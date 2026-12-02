@@ -351,6 +351,16 @@ fun SettingsScreen() {
         Text("Які сигнали торгувати:")
         SIGNAL_TYPES.forEach { ToggleRow("bx_type_$it", it, true) }
 
+        Section("Моментум-сканер (окремо від ndscan)")
+        ToggleRow("mom_enabled", "Сканер увімкнено", true)
+        ToggleRow("mom_trade", "Відкривати угоди на BingX (якщо автоторгівля увімкнена)", true)
+        Field("mom_usd", "Розмір угоди, $ (з плечем)", "15", number = true)
+        Field("mom_lever", "Плече", "3", number = true)
+        Field("mom_max_pos", "Макс. позицій", "2", number = true)
+        Field("mom_tp", "Тейк, %", "8", number = true)
+        Field("mom_sl", "Стоп, %", "4", number = true)
+        Field("mom_eval_h", "Вийти через, год", "12", number = true)
+
         Section("Сканер (змінні оточення ndscan)")
         ENV_FIELDS.forEach { (k, def) -> Field("env_$k", k, def, number = true) }
         Field("env_BSC_RPCS", "BSC RPC (через кому; свій ключ NodeReal/Ankr — першим)", DEFAULT_RPCS)

@@ -86,6 +86,14 @@ object Settings {
         File(dir, "okx_keys.json").delete()   // від старої версії на OKX
         val okx = File(dir, "bingx_keys.json")
         val key = p.getString("bx_key", "")!!.trim()
+        fun num(k: String, d: Double) = p.getString(k, null)?.trim()?.toDoubleOrNull() ?: d
+        val mom = JSONObject()
+            .put("enabled", p.getBoolean("mom_enabled", true))
+            .put("trade", p.getBoolean("mom_trade", true))
+            .put("usd", num("mom_usd", 15.0)).put("lever", num("mom_lever", 3.0).toInt())
+            .put("max_pos", num("mom_max_pos", 2.0).toInt())
+            .put("tp_pct", num("mom_tp", 8.0)).put("sl_pct", num("mom_sl", 4.0)).put("eval_h", num("mom_eval_h", 12.0))
+        File(dir, "momentum.json").writeText(mom.toString())
         if (key.isEmpty()) { okx.delete(); return }
         val types = JSONArray()
         SIGNAL_TYPES.filter { p.getBoolean("bx_type_$it", true) }.forEach { types.put(it) }
