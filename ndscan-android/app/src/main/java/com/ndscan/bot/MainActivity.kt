@@ -353,6 +353,7 @@ fun SettingsScreen() {
 
         Section("Сканер (змінні оточення ndscan)")
         ENV_FIELDS.forEach { (k, def) -> Field("env_$k", k, def, number = true) }
+        Field("env_BSC_RPCS", "BSC RPC (через кому; свій ключ NodeReal/Ankr — першим)", DEFAULT_RPCS)
 
         Button(onClick = {
             p.edit().apply {

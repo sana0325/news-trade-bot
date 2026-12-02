@@ -18,6 +18,8 @@ val ENV_FIELDS = listOf(
     "POLL_SEC" to "4",
 )
 
+const val DEFAULT_RPCS = "https://bsc-rpc.publicnode.com,https://bsc.drpc.org,https://bsc-dataseed.bnbchain.org,https://bsc-dataseed1.defibit.io,https://bsc-dataseed1.ninicoin.io,https://binance.llamarpc.com"
+
 const val DEFAULT_LADDER = "100, 140, 200, 280, 400, 560, 800, 1100"
 
 val SIGNAL_TYPES = listOf("CEX_IN", "CEX_OUT", "FRESH_BUY", "WATCH_OUT")
@@ -56,7 +58,8 @@ object Settings {
     fun envJson(ctx: Context): String {
         val p = secure(ctx)
         val o = JSONObject()
-        for ((k, def) in ENV_FIELDS) o.put(k, p.getString("env_$k", def)?.trim().takeUnless { it.isNullOrEmpty() } ?: def)
+        for ((k, def) in ENV_FIELDS + ("BSC_RPCS" to DEFAULT_RPCS))
+            o.put(k, p.getString("env_$k", def)?.replace(" ", "")?.trim().takeUnless { it.isNullOrEmpty() } ?: def)
         return o.toString()
     }
 
