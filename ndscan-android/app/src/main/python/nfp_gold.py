@@ -207,6 +207,7 @@ class NfpGold:
         except Exception: pass
 
     def _journal(self, **row):
+        self.log("журнал nfp_journal.csv: " + ",".join(str(row.get(k, "")) for k in JOURNAL_HEAD))
         new = not os.path.exists(self.journal)
         with open(self.journal, "a", newline="", encoding="utf-8-sig") as f:
             w = csv.DictWriter(f, JOURNAL_HEAD)
@@ -235,9 +236,10 @@ class NfpGold:
         while not stopped():
             self.clock.maybe_resync()
             if os.path.exists(self.test_flag):
+                req = self._load(self.test_flag, {})
                 try: os.remove(self.test_flag)
                 except OSError: pass
-                self.run_test(stopped); continue
+                self.run_test(stopped, req.get("threshold") if isinstance(req, dict) else None); continue
             self.cfg = self.load_cfg()
             if not self.cfg["enabled"]:
                 time.sleep(1); continue
@@ -251,8 +253,12 @@ class NfpGold:
             time.sleep(1)
         self.feed.stop()
 
-    def run_test(self, stopped):
+    def run_test(self, stopped, threshold=None):
+        """Тест: реліз через 60 с, завжди dry-run. threshold — поріг лише для тесту (0 = гарантований «вхід»)."""
         cfg = dict(self.load_cfg(), dry_run=True)
+        if threshold is not None:
+            cfg["threshold_usd"] = float(threshold)
+            self.log(f"ТЕСТ: поріг для тесту {cfg['threshold_usd']:g}$ (реальний режим не змінюється)")
         r = self.clock.now_ms() + 60_000
         d = "TEST-" + fmt_ms(r)[:10]
         self.notify(f"ТЕСТ: реліз через 60 с ({fmt_ms(r)[11:23]} Київ за часом сервера), dry-run")
@@ -401,6 +407,7 @@ class NfpGold:
             self.notify(f"{d}: T+{cfg['decide_after_s']}s REF {ref}, ціна {p}, рух {move:+.2f}$ — рішення: skip (< {cfg['threshold_usd']}$)")
             self._journal(date=d, ref=ref, price_t3=p, move=move, status=tag + "skip"); return
         side = "BUY" if move > 0 else "SELL"
+        if move == 0: self.log("рух 0$ (лише з тестовим порогом 0) — напрямок умовно SELL")
         self.notify(f"{d}: T+{cfg['decide_after_s']}s REF {ref}, ціна {p}, рух {move:+.2f}$ — рішення: вхід {side} {qty}"
                     f"{' [DRY]' if dry else ''}")
         (self._simulate if dry else self._trade)(d, r, cfg, ref, p, move, side, stopped)
@@ -422,6 +429,11 @@ class NfpGold:
         fees = round((entry + exit_px) * q * fee_rate, 4)
         pnl = round((exit_px - entry) * sgn * q, 4)
         status = "DRY SL" if hit is not None else "DRY closed T+60"
+        exit_side = "SELL" if side == "BUY" else "BUY"
+        if hit is not None:
+            self.log(f"[DRY] аварійний STOP_MARKET {exit_side} спрацював @ {sl} (ціна {hit})")
+        else:
+            self.log(f"[DRY] вихід T+{cfg['exit_after_s']}s: MARKET {exit_side} {q} reduceOnly @~{exit_px}; стоп {sl} знято")
         self._journal(date=d, ref=ref, price_t3=p, move=move, side=side, entry_fill=entry, sl_price=sl,
                       exit_fill=exit_px, entry_slippage=round((entry - p) * sgn, 4), pnl_usd=pnl, fees=fees, status=status)
         self.notify(f"{d}: результат [DRY] {side} {q} {entry} → {exit_px}{' (аварійний SL)' if hit is not None else ''}: "
@@ -529,12 +541,13 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="NFP Gold")
     ap.add_argument("--dir", default=os.path.dirname(os.path.abspath(__file__)))
     ap.add_argument("--test", action="store_true", help="реліз через 60 с, dry-run")
+    ap.add_argument("--test-threshold", type=float, default=None, help="поріг руху лише для тесту, напр. 0")
     a = ap.parse_args()
     lg = lambda s: print(datetime.now().strftime("%H:%M:%S.%f")[:-3], s, flush=True)
     g = NfpGold(a.dir, lg, lambda t: None)
     g.clock.sync(); g.feed.start()
     if a.test:
-        g.run_test(lambda: False)
+        g.run_test(lambda: False, a.test_threshold)
         g.feed.stop()
     else:
         g.run_loop(lambda: False)
