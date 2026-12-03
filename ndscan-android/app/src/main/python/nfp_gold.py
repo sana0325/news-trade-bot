@@ -6,7 +6,6 @@ NFP Gold — торгівля XAUT-USDT (BingX USDT-M perpetual) на виход
   REF = остання ціна угоди на T-2s; P = остання ціна на T+3s.
   |P-REF| < threshold_usd -> skip.  P>REF -> MARKET BUY, P<REF -> MARKET SELL.
   Обсяг (T-10хв і T-2s): min(баланс*risk_pct/100/risk_per_oz_usd, вільна_маржа*плече/ціна/1.10, max_qty), вниз до кроку лота.
-  Пауза нових входів інших стратегій з T-10хв до T+2хв (nfp_pause_active), відкриті позиції не чіпаються.
   Одразу після входу — аварійний STOP_MARKET на emergency_sl_usd проти позиції від фактичної ціни входу.
   T+60s — закрити MARKET (reduceOnly / positionSide) і зняти стоп.
   Будь-яка помилка після входу -> закрити позицію по ринку і зняти всі ордери по символу.
@@ -494,21 +493,6 @@ class NfpGold:
             # гарантія: після виходу по символу не лишається ордерів
             try: self._signed("DELETE", "/openApi/swap/v2/trade/allOpenOrders", {"symbol": cfg["symbol"]})
             except Exception: pass
-
-
-def nfp_pause_active(data_dir, now=None):
-    """True з T-10хв до T+2хв у день NFP (15:20–15:32 Київ), якщо NFP Gold увімкнено. Для інших стратегій."""
-    try:
-        with open(os.path.join(data_dir, "nfp_gold.json"), encoding="utf-8-sig") as f: c = json.load(f)
-    except Exception:
-        c = {}
-    if not c.get("enabled", DEFAULTS["enabled"]): return False
-    now_ms = (now if now is not None else time.time()) * 1000
-    for d in c.get("nfp_dates", DEFAULTS["nfp_dates"]):
-        try: r = release_ms(d)
-        except Exception: continue
-        if r - PREP_BEFORE_S * 1000 <= now_ms <= r + 120_000: return True
-    return False
 
 
 def run_loop(data_dir, log, tg, stopped):

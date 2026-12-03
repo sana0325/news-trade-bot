@@ -29,17 +29,6 @@ import requests
 class BingXError(RuntimeError): pass
 
 
-def _nfp_pause(data_dir):
-    """Вікно NFP Gold: інші стратегії не відкривають нових угод. Помилка перевірки не блокує торгівлю."""
-    try:
-        from nfp_gold import nfp_pause_active
-        for d in (data_dir, os.path.dirname(os.path.abspath(data_dir))):   # моментум торгує з підтеки momentum/
-            if os.path.exists(os.path.join(d, "nfp_gold.json")): return nfp_pause_active(d)
-        return False
-    except Exception:
-        return False
-
-
 class BingX:
     LIVE = "https://open-api.bingx.com"
     DEMO = "https://open-api-vst.bingx.com"
@@ -244,8 +233,6 @@ class Trader:
     def on_signal(self, typ, symbol, dirn, sid):
         if not self.enabled or typ not in self.types or dirn not in ("LONG", "SHORT"): return
         tag = f"BingX {typ} {dirn} {symbol}"
-        if _nfp_pause(self.data_dir):
-            self.log(f"{tag}: пауза нових входів на час NFP (T-10хв…T+2хв) — пропуск"); return
         ev_key = f"{symbol}|{dirn}"
         if time.time() - self.last.get(ev_key, 0) < self.window_h * 3600:
             self.log(f"{tag}: та сама подія (<{self.window_h:g}г від попередньої угоди) — пропуск"); return
