@@ -4,7 +4,9 @@ NFP Gold — торгівля XAUT-USDT (BingX USDT-M perpetual) на виход
 Логіка (перевірена бектестом, НЕ змінювати):
   T = 08:30 America/New_York у дату з nfp_dates.
   REF = остання ціна угоди на T-2s; P = остання ціна на T+3s.
-  |P-REF| < threshold_usd -> skip.  P>REF -> MARKET BUY, P<REF -> MARKET SELL, обсяг qty.
+  |P-REF| < threshold_usd -> skip.  P>REF -> MARKET BUY, P<REF -> MARKET SELL.
+  Обсяг (T-10хв і T-2s): min(баланс*risk_pct/100/risk_per_oz_usd, вільна_маржа*плече/ціна/1.10, max_qty), вниз до кроку лота.
+  Пауза нових входів інших стратегій з T-10хв до T+2хв (nfp_pause_active), відкриті позиції не чіпаються.
   Одразу після входу — аварійний STOP_MARKET на emergency_sl_usd проти позиції від фактичної ціни входу.
   T+60s — закрити MARKET (reduceOnly / positionSide) і зняти стоп.
   Будь-яка помилка після входу -> закрити позицію по ринку і зняти всі ордери по символу.
@@ -17,7 +19,7 @@ NFP Gold — торгівля XAUT-USDT (BingX USDT-M perpetual) на виход
 Журнал: nfp_journal.csv. Тест: файл nfp_test_request у теці даних (кнопка в застосунку) або
 `python nfp_gold.py --test --dir <тека>` — «реліз через 60 с», завжди dry_run.
 """
-import csv, gzip, json, os, threading, time, uuid
+import csv, gzip, json, math, os, threading, time, uuid
 from collections import deque
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
@@ -31,8 +33,9 @@ NY = ZoneInfo("America/New_York")
 KYIV = ZoneInfo("Europe/Kyiv")
 
 DEFAULTS = {
-    "enabled": False, "symbol": "XAUT-USDT", "qty": 2, "leverage": 20, "margin": "ISOLATED",
-    "ref_before_s": 2, "decide_after_s": 3, "threshold_usd": 3.0, "emergency_sl_usd": 15, "exit_after_s": 60,
+    "enabled": True, "symbol": "XAUT-USDT", "leverage": 20, "margin": "ISOLATED",
+    "risk_pct": 3.0, "risk_per_oz_usd": 27, "max_qty": 2,
+    "ref_before_s": 2, "decide_after_s": 3, "threshold_usd": 3.0, "emergency_sl_usd": 25, "exit_after_s": 60,
     "nfp_dates": ["2026-12-04", "2027-01-08", "2027-02-05", "2027-03-05"],
     "dry_run": True,
 }
@@ -224,8 +227,8 @@ class NfpGold:
         self.clock.sync()
         self.feed.start()
         d, r = self.next_release()
-        self.log(f"старт: {'DRY-RUN' if self.cfg['dry_run'] else 'РЕАЛЬНА ТОРГІВЛЯ'}, {self.cfg['symbol']} qty {self.cfg['qty']} "
-                 f"x{self.cfg['leverage']}, наступний NFP: " + (f"{d} о {fmt_ms(r)[11:16]} Київ" if d else "немає дат"))
+        self.log(f"старт: {'DRY-RUN' if self.cfg['dry_run'] else 'РЕАЛЬНА ТОРГІВЛЯ'}, {self.cfg['symbol']} ризик {self.cfg['risk_pct']:g}% "
+                 f"/ {self.cfg['risk_per_oz_usd']:g}$/oz, max {self.cfg['max_qty']:g}, x{self.cfg['leverage']}, наступний NFP: " + (f"{d} о {fmt_ms(r)[11:16]} Київ" if d else "немає дат"))
         while not stopped():
             self.clock.maybe_resync()
             if os.path.exists(self.test_flag):
@@ -252,85 +255,145 @@ class NfpGold:
         self.notify(f"ТЕСТ: реліз через 60 с ({fmt_ms(r)[11:23]} Київ за часом сервера), dry-run")
         self.run_event(d, r, cfg, stopped)
 
+    # ---- рахунок і розмір позиції ----
+    def _load_contract(self, sym):
+        if self.contract.get("symbol") == sym: return
+        for c in self.public.req("GET", "/openApi/swap/v2/quote/contracts", auth=False) or []:
+            if c.get("symbol") == sym: self.contract = c; return
+        raise RuntimeError(f"{sym} не знайдено серед контрактів BingX")
+
+    def _account(self, sym):
+        """(баланс, вільна маржа, є позиція по символу?) або виняток."""
+        bal = self._signed("GET", "/openApi/swap/v3/user/balance", {})
+        rows = bal if isinstance(bal, list) else [bal or {}]
+        row = next((x for x in rows if x.get("asset") in ("USDT", "VST")), rows[0] if rows else {})
+        balance = _f(row.get("balance")) or _f(row.get("equity"))
+        free = _f(row.get("availableMargin"))
+        pos = self._signed("GET", "/openApi/swap/v2/user/positions", {"symbol": sym}) or []
+        has_pos = any(_f(x.get("positionAmt")) != 0 for x in pos)
+        return balance, free, has_pos
+
+    def size(self, cfg, price, tag):
+        """qty = min(qty_risk, qty_margin, max_qty), вниз до кроку лота. Повертає (qty, problems)."""
+        sym, problems = cfg["symbol"], []
+        prec = int(self.contract.get("quantityPrecision", 6))
+        step = 10 ** -prec
+        min_lot = max(_f(self.contract.get("tradeMinQuantity")), _f(self.contract.get("tradeMinUSDT")) / price if price else 0)
+        min_lot = round(math.ceil(min_lot / step - 1e-9) * step, prec)
+        if self.api is None:
+            self.log(f"{tag}: ключі BingX не задано — баланс невідомий")
+            return None, ["ключі BingX не задано"], min_lot
+        balance, free, has_pos = self._account(sym)
+        q_risk = balance * cfg["risk_pct"] / 100 / cfg["risk_per_oz_usd"]
+        q_margin = free * cfg["leverage"] / price / 1.10
+        raw = min(q_risk, q_margin, cfg["max_qty"])
+        qty = round(math.floor(raw / step + 1e-9) * step, prec)
+        self.log(f"{tag}: баланс {balance:,.2f}, вільно {free:,.2f}, ціна {price} | qty_risk {q_risk:.6f} "
+                 f"({cfg['risk_pct']:g}% / {cfg['risk_per_oz_usd']:g}$/oz), qty_margin {q_margin:.6f} (x{cfg['leverage']} /1.10), "
+                 f"max {cfg['max_qty']:g} -> qty {qty:.{prec}f} (крок {step:.{prec}f}, мін. лот {min_lot:.{prec}f})")
+        if has_pos:
+            problems.append(f"по {sym} вже є позиція іншої стратегії — не змішую")
+        if qty < min_lot:
+            msg = f"пропуск: обсяг {qty:.{prec}f} < мін. лот {min_lot:.{prec}f} (баланс {balance:,.2f}, вільно {free:,.2f})"
+            self.log(msg); problems.append(msg)
+        return qty, problems, min_lot
+
     # ---- перевірки за 10 хв ----
     def prepare(self, cfg):
         sym, problems = cfg["symbol"], []
-        # з'єднання
         t_end = time.time() + 20
         while not self.feed.connected and time.time() < t_end: time.sleep(0.5)
         if not self.feed.connected: problems.append("немає WebSocket з'єднання з потоком угод")
         try: self.clock.sync()
         except Exception as e: problems.append(f"час сервера недоступний ({e})")
-        if self.api is None:
-            if cfg["dry_run"]:
-                self.log("ключі BingX не задано — dry-run без перевірки рахунку"); return problems
-            return problems + ["ключі BingX не задано"]
+        qty = None
         try:
-            for c in self.api.req("GET", "/openApi/swap/v2/quote/contracts", auth=False) or []:
-                if c.get("symbol") == sym: self.contract = c
-            if not self.contract: problems.append(f"{sym} не знайдено серед контрактів")
-            dual = self._signed("GET", "/openApi/swap/v1/positionSide/dual", {}) or {}
-            self.hedge = str(dual.get("dualSidePosition")).lower() == "true"
-            bal = self._signed("GET", "/openApi/swap/v3/user/balance", {})
-            rows = bal if isinstance(bal, list) else [bal or {}]
-            row = next((x for x in rows if x.get("asset") in ("USDT", "VST")), rows[0] if rows else {})
-            avail = _f(row.get("availableMargin"))
+            self._load_contract(sym)
+            if self.api is not None:
+                dual = self._signed("GET", "/openApi/swap/v1/positionSide/dual", {}) or {}
+                self.hedge = str(dual.get("dualSidePosition")).lower() == "true"
+                self.log(f"рахунок: {'ДЕМО' if self.api.demo else 'РЕАЛ'}, режим {'hedge' if self.hedge else 'one-way'}")
             px, _ = self.feed.last()
-            need = cfg["qty"] * (px or 0) / cfg["leverage"] * 1.1 if px else 0
-            self.log(f"рахунок: {'ДЕМО' if self.api.demo else 'РЕАЛ'}, доступно {avail:,.2f} {row.get('asset', '')}, "
-                     f"потрібно ~{need:,.2f} (qty {cfg['qty']} x ~{px} / x{cfg['leverage']} +10%), "
-                     f"режим {'hedge' if self.hedge else 'one-way'}")
-            if need and avail < need: problems.append(f"мало маржі: {avail:,.2f} < ~{need:,.2f}")
-            pos = self._signed("GET", "/openApi/swap/v2/user/positions", {"symbol": sym}) or []
-            if any(_f(p.get("positionAmt")) != 0 for p in pos): problems.append(f"вже є відкрита позиція по {sym}")
-            if cfg["dry_run"]:
-                self.log(f"dry-run: плече x{cfg['leverage']} і {cfg['margin']} не виставляю")
+            if px:
+                qty, pr, _ = self.size(cfg, px, "T-10хв")
+                problems += pr
             else:
-                self._signed("POST", "/openApi/swap/v2/trade/marginType", {"symbol": sym, "marginType": cfg["margin"]})
-                for side in (("LONG", "SHORT") if self.hedge else ("BOTH",)):
-                    self._signed("POST", "/openApi/swap/v2/trade/leverage", {"symbol": sym, "side": side, "leverage": cfg["leverage"]})
+                problems.append("немає ціни з потоку угод")
+            if self.api is not None:
+                if cfg["dry_run"]:
+                    self.log(f"dry-run: плече x{cfg['leverage']} і {cfg['margin']} не виставляю")
+                elif problems:
+                    self.log("є проблеми — плече і тип маржі не змінюю")
+                else:
+                    self._signed("POST", "/openApi/swap/v2/trade/marginType", {"symbol": sym, "marginType": cfg["margin"]})
+                    for side in (("LONG", "SHORT") if self.hedge else ("BOTH",)):
+                        self._signed("POST", "/openApi/swap/v2/trade/leverage", {"symbol": sym, "side": side, "leverage": cfg["leverage"]})
         except BingXError as e:
             problems.append(f"BingX: {e}")
         except Exception as e:
             problems.append(f"перевірка: {e}")
-        return problems
+        return qty, problems
+
+    def _dry_qty(self, cfg, qty, min_lot):
+        """У dry-run тест має пройти до кінця: якщо розмір не порахувався або замалий — уявний обсяг."""
+        if qty is not None and qty >= min_lot: return qty
+        q = cfg["max_qty"] if qty is None else min_lot
+        self.log(f"⚠️ DRY: для симуляції беру обсяг {q:g}")
+        return q
 
     # ---- подія ----
     def run_event(self, d, r, cfg, stopped):
+        cfg = dict(cfg)
         dry = cfg["dry_run"] or self.api is None
         prep_at = r - PREP_BEFORE_S * 1000
         if self.clock.now_ms() < prep_at and not self.clock.sleep_until(prep_at, stopped): return
-        problems = self.prepare(cfg)
-        if problems:
+        qty, problems = self.prepare(cfg)
+        if problems and not dry:
             self.notify(f"{d}: НЕ торгую — " + "; ".join(problems))
             self._journal(date=d, status="no-trade: " + "; ".join(problems)); return
-        self.notify(f"{d}: готовий. Реліз {fmt_ms(r)[11:19]} Київ, {cfg['symbol']} qty {cfg['qty']} x{cfg['leverage']}, "
+        if problems:
+            self.notify(f"{d}: ⚠️ DRY, попередження (у реальному режимі угоди не було б): " + "; ".join(problems))
+        self.notify(f"{d}: готовий. Реліз {fmt_ms(r)[11:19]} Київ, {cfg['symbol']} qty {f'{qty:.6f}'.rstrip('0').rstrip('.') if qty is not None else '?'} x{cfg['leverage']}, "
                     f"поріг {cfg['threshold_usd']}$, SL {cfg['emergency_sl_usd']}$, {'DRY-RUN' if dry else 'РЕАЛ'}")
 
         t_ref, t_dec = r - cfg["ref_before_s"] * 1000, r + cfg["decide_after_s"] * 1000
         if not self.clock.sleep_until(t_ref + 200, stopped): return     # +200 мс: угода з T<=t_ref встигає прийти по WS
         ref, ref_t = self.feed.price_at(t_ref)
         self.log(f"REF @T-{cfg['ref_before_s']}s = {ref} (угода {fmt_ms(ref_t)[11:23] if ref_t else '—'})")
+        # повторний розрахунок обсягу на T-2s
+        problems, min_lot = [], 0
+        try:
+            qty, problems, min_lot = self.size(cfg, ref or self.feed.last()[0], f"T-{cfg['ref_before_s']}s")
+        except Exception as e:
+            problems = [f"розрахунок обсягу: {e}"]
+        if problems and not dry:
+            self.notify(f"{d}: НЕ торгую — " + "; ".join(problems))
+            self._journal(date=d, ref=ref or "", status="no-trade: " + "; ".join(problems)); return
+        if dry:
+            if problems: self.log("⚠️ DRY: " + "; ".join(problems))
+            qty = self._dry_qty(cfg, qty, min_lot)
+        cfg["qty"] = qty
         if not self.clock.sleep_until(t_dec, stopped): return
         p, p_t = self.feed.price_at(t_dec)
-        self.log(f"P @T+{cfg['decide_after_s']}s = {p} (угода {fmt_ms(p_t)[11:23] if p_t else '—'})")
+        tag = "DRY " if dry else ""
         if ref is None or p is None:
-            self.notify(f"{d}: skip — немає ціни (REF {ref}, P {p})")
-            self._journal(date=d, ref=ref or "", price_t3=p or "", status="skip: no price"); return
+            self.notify(f"{d}: T+{cfg['decide_after_s']}s REF {ref}, ціна {p} — skip, немає ціни")
+            self._journal(date=d, ref=ref or "", price_t3=p or "", status=tag + "skip: no price"); return
         move = round(p - ref, 4)
         if abs(move) < cfg["threshold_usd"]:
-            self.notify(f"{d}: skip — рух {move:+.2f}$ < {cfg['threshold_usd']}$ (REF {ref}, P {p})")
-            self._journal(date=d, ref=ref, price_t3=p, move=move, status="skip"); return
+            self.notify(f"{d}: T+{cfg['decide_after_s']}s REF {ref}, ціна {p}, рух {move:+.2f}$ — рішення: skip (< {cfg['threshold_usd']}$)")
+            self._journal(date=d, ref=ref, price_t3=p, move=move, status=tag + "skip"); return
         side = "BUY" if move > 0 else "SELL"
-        self.notify(f"{d}: вхід {side} (REF {ref} → P {p}, рух {move:+.2f}$){' [dry-run]' if dry else ''}")
+        self.notify(f"{d}: T+{cfg['decide_after_s']}s REF {ref}, ціна {p}, рух {move:+.2f}$ — рішення: вхід {side} {qty}"
+                    f"{' [DRY]' if dry else ''}")
         (self._simulate if dry else self._trade)(d, r, cfg, ref, p, move, side, stopped)
 
     def _simulate(self, d, r, cfg, ref, p, move, side, stopped):
-        sgn = 1 if side == "BUY" else -1
+        sgn, q = (1 if side == "BUY" else -1), cfg["qty"]
         entry, _ = self.feed.last()
         entry = entry or p
-        sl = round(entry - sgn * cfg["emergency_sl_usd"], 2)
-        self.log(f"[dry-run] MARKET {side} {cfg['qty']} @~{entry}; STOP_MARKET {'SELL' if side == 'BUY' else 'BUY'} @ {sl}")
+        sl = round(entry - sgn * cfg["emergency_sl_usd"], int(self.contract.get("pricePrecision", 2)))
+        self.log(f"[DRY] MARKET {side} {q} @~{entry}; STOP_MARKET {'SELL' if side == 'BUY' else 'BUY'} @ {sl}")
         t_exit = r + cfg["exit_after_s"] * 1000
         hit = None
         while self.clock.now_ms() < t_exit and not stopped():
@@ -339,18 +402,20 @@ class NfpGold:
             time.sleep(0.2)
         exit_px = sl if hit is not None else (self.feed.last()[0] or entry)
         fee_rate = _f(self.contract.get("takerFeeRate"), 0.0005)
-        fees = round((entry + exit_px) * cfg["qty"] * fee_rate, 4)
-        pnl = round((exit_px - entry) * sgn * cfg["qty"], 4)
-        status = "dry-run SL" if hit is not None else "dry-run"
+        fees = round((entry + exit_px) * q * fee_rate, 4)
+        pnl = round((exit_px - entry) * sgn * q, 4)
+        status = "DRY SL" if hit is not None else "DRY closed T+60"
         self._journal(date=d, ref=ref, price_t3=p, move=move, side=side, entry_fill=entry, sl_price=sl,
                       exit_fill=exit_px, entry_slippage=round((entry - p) * sgn, 4), pnl_usd=pnl, fees=fees, status=status)
-        self.notify(f"{d}: результат [dry-run] {side} {entry} → {exit_px}{' (аварійний SL)' if hit is not None else ''}: "
+        self.notify(f"{d}: результат [DRY] {side} {q} {entry} → {exit_px}{' (аварійний SL)' if hit is not None else ''}: "
                     f"PnL {pnl:+.2f}$, комісії ~{fees:.2f}$, нетто {pnl - fees:+.2f}$")
 
     def _order(self, cfg, side, typ, close=False, stop_price=None, qty=None):
         """Ордер з урахуванням режиму позицій: one-way -> BOTH + reduceOnly; hedge -> LONG/SHORT (reduceOnly не приймається)."""
         long_pos = (side == "BUY") != close
-        o = {"symbol": cfg["symbol"], "side": side, "type": typ, "quantity": qty or cfg["qty"]}
+        q = qty or cfg["qty"]
+        o = {"symbol": cfg["symbol"], "side": side, "type": typ,
+             "quantity": f"{q:.{int(self.contract.get('quantityPrecision', 6))}f}".rstrip("0").rstrip(".")}
         if self.hedge:
             o["positionSide"] = "LONG" if long_pos else "SHORT"
         else:
@@ -429,6 +494,21 @@ class NfpGold:
             # гарантія: після виходу по символу не лишається ордерів
             try: self._signed("DELETE", "/openApi/swap/v2/trade/allOpenOrders", {"symbol": cfg["symbol"]})
             except Exception: pass
+
+
+def nfp_pause_active(data_dir, now=None):
+    """True з T-10хв до T+2хв у день NFP (15:20–15:32 Київ), якщо NFP Gold увімкнено. Для інших стратегій."""
+    try:
+        with open(os.path.join(data_dir, "nfp_gold.json"), encoding="utf-8-sig") as f: c = json.load(f)
+    except Exception:
+        c = {}
+    if not c.get("enabled", DEFAULTS["enabled"]): return False
+    now_ms = (now if now is not None else time.time()) * 1000
+    for d in c.get("nfp_dates", DEFAULTS["nfp_dates"]):
+        try: r = release_ms(d)
+        except Exception: continue
+        if r - PREP_BEFORE_S * 1000 <= now_ms <= r + 120_000: return True
+    return False
 
 
 def run_loop(data_dir, log, tg, stopped):

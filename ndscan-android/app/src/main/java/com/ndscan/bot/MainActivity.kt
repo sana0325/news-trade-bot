@@ -362,12 +362,14 @@ fun SettingsScreen() {
         Field("mom_eval_h", "Вийти через, год", "12", number = true)
 
         Section("NFP Gold (XAUT на виході Non-Farm Payrolls)")
-        ToggleRow("nfp_enabled", "Стратегія увімкнена", false)
+        ToggleRow("nfp_on", "Стратегія увімкнена", true)
         ToggleRow("nfp_dry_run", "Dry-run (без реальних ордерів)", true)
-        Field("nfp_qty", "Обсяг, XAUT", "2", number = true)
+        Field("nfp_risk_pct", "Ризик на угоду, % балансу", "3.0", number = true)
+        Field("nfp_risk_oz", "Ризик на 1 oz, $ (стоп + проковзування)", "27", number = true)
+        Field("nfp_max_qty", "Макс. обсяг, XAUT", "2", number = true)
         Field("nfp_leverage", "Плече", "20", number = true)
         Field("nfp_threshold", "Поріг руху, $", "3.0", number = true)
-        Field("nfp_sl", "Аварійний стоп, $", "15", number = true)
+        Field("nfp_sl_usd", "Аварійний стоп, $", "25", number = true)
         Field("nfp_dates", "Дати NFP (через кому)", NFP_DATES_DEFAULT)
         OutlinedButton(onClick = {
             Settings.requestNfpTest(ctx)

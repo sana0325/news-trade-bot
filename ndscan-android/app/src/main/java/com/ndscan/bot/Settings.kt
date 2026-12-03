@@ -83,10 +83,11 @@ object Settings {
         p.getString("nfp_dates", NFP_DATES_DEFAULT)!!.split(',', ' ', ';').map { it.trim() }
             .filter { Regex("\\d{4}-\\d{2}-\\d{2}").matches(it) }.forEach { dates.put(it) }
         File(ctx.filesDir, "nfp_gold.json").writeText(JSONObject()
-            .put("enabled", p.getBoolean("nfp_enabled", false))
+            .put("enabled", p.getBoolean("nfp_on", true))
             .put("dry_run", p.getBoolean("nfp_dry_run", true))
-            .put("qty", num("nfp_qty", 2.0)).put("leverage", num("nfp_leverage", 20.0).toInt())
-            .put("threshold_usd", num("nfp_threshold", 3.0)).put("emergency_sl_usd", num("nfp_sl", 15.0))
+            .put("risk_pct", num("nfp_risk_pct", 3.0)).put("risk_per_oz_usd", num("nfp_risk_oz", 27.0))
+            .put("max_qty", num("nfp_max_qty", 2.0)).put("leverage", num("nfp_leverage", 20.0).toInt())
+            .put("threshold_usd", num("nfp_threshold", 3.0)).put("emergency_sl_usd", num("nfp_sl_usd", 25.0))
             .put("nfp_dates", dates).toString(1))
     }
 
