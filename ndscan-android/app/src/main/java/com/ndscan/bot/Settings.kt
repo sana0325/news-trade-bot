@@ -85,6 +85,13 @@ object Settings {
         File(ctx.filesDir, "nfp_gold.json").writeText(JSONObject()
             .put("enabled", p.getBoolean("nfp_on", true))
             .put("dry_run", p.getBoolean("nfp_dry_run", true))
+            .put("sizing", if (p.getBoolean("nfp_ladder", true)) "ladder" else "risk")
+            .put("margin_pct", num("nfp_margin_pct", 0.45))
+            .put("ladder_steps", JSONArray().apply {
+                val st = p.getString("nfp_ladder_steps", DEFAULT_LADDER)!!.split(',', ' ', ';').mapNotNull { it.trim().toDoubleOrNull() }
+                (st.ifEmpty { DEFAULT_LADDER.split(',').map { it.trim().toDouble() } }).forEach { put(it) }
+            })
+            .put("step_down_dd_pct", num("nfp_ladder_dd", 20.0))
             .put("risk_pct", num("nfp_risk_pct", 3.0)).put("risk_per_oz_usd", num("nfp_risk_oz", 27.0))
             .put("max_qty", num("nfp_max_qty", 2.0)).put("leverage", num("nfp_leverage", 20.0).toInt())
             .put("threshold_usd", num("nfp_threshold", 3.0)).put("emergency_sl_usd", num("nfp_sl_usd", 25.0))

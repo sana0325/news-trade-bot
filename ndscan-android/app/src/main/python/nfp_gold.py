@@ -5,7 +5,9 @@ NFP Gold — торгівля XAUT-USDT (BingX USDT-M perpetual) на виход
   T = 08:30 America/New_York у дату з nfp_dates.
   REF = остання ціна угоди на T-2s; P = остання ціна на T+3s.
   |P-REF| < threshold_usd -> skip.  P>REF -> MARKET BUY, P<REF -> MARKET SELL.
-  Обсяг (T-10хв і T-2s): min(баланс*risk_pct/100/risk_per_oz_usd, вільна_маржа*плече/ціна/1.10, max_qty), вниз до кроку лота.
+  Обсяг (T-10хв і T-2s): min(qty_main, вільна_маржа*плече/ціна/1.10, max_qty), вниз до кроку лота.
+    sizing=ladder: qty_main = база_драбинки*margin_pct*плече/ціна (як у ndscan, стан у nfp_ladder.json);
+    sizing=risk:   qty_main = баланс*risk_pct/100/risk_per_oz_usd.
   Одразу після входу — аварійний STOP_MARKET на emergency_sl_usd проти позиції від фактичної ціни входу.
   T+60s — закрити MARKET (reduceOnly / positionSide) і зняти стоп.
   Будь-яка помилка після входу -> закрити позицію по ринку і зняти всі ордери по символу.
@@ -25,7 +27,7 @@ from zoneinfo import ZoneInfo
 
 import requests
 
-from bingx_trader import BingX, BingXError, _f
+from bingx_trader import BingX, BingXError, _f, ladder_eval
 
 WS_URL = "wss://open-api-swap.bingx.com/swap-market"
 NY = ZoneInfo("America/New_York")
@@ -33,6 +35,8 @@ KYIV = ZoneInfo("Europe/Kyiv")
 
 DEFAULTS = {
     "enabled": True, "symbol": "XAUT-USDT", "leverage": 20, "margin": "ISOLATED",
+    "sizing": "ladder",            # ladder — драбинка як у ndscan; risk — від ризику risk_pct
+    "margin_pct": 0.45, "ladder_steps": [100, 140, 200, 280, 400, 560, 800, 1100], "step_down_dd_pct": 20.0,
     "risk_pct": 3.0, "risk_per_oz_usd": 27, "max_qty": 2,
     "ref_before_s": 2, "decide_after_s": 3, "threshold_usd": 3.0, "emergency_sl_usd": 25, "exit_after_s": 60,
     "nfp_dates": ["2026-12-04", "2027-01-08", "2027-02-05", "2027-03-05"],
@@ -167,6 +171,7 @@ class NfpGold:
         self.cfg_path = cfg_path or os.path.join(data_dir, "nfp_gold.json")
         self.keys_path = keys_path or os.path.join(data_dir, "bingx_keys.json")
         self.journal = os.path.join(data_dir, "nfp_journal.csv")
+        self.ladder_path = os.path.join(data_dir, "nfp_ladder.json")   # окремо від драбинки ndscan
         self.test_flag = os.path.join(data_dir, "nfp_test_request")
         self.cfg = self.load_cfg()
         self.api = api
@@ -226,8 +231,7 @@ class NfpGold:
         self.clock.sync()
         self.feed.start()
         d, r = self.next_release()
-        self.log(f"старт: {'DRY-RUN' if self.cfg['dry_run'] else 'РЕАЛЬНА ТОРГІВЛЯ'}, {self.cfg['symbol']} ризик {self.cfg['risk_pct']:g}% "
-                 f"/ {self.cfg['risk_per_oz_usd']:g}$/oz, max {self.cfg['max_qty']:g}, x{self.cfg['leverage']}, наступний NFP: " + (f"{d} о {fmt_ms(r)[11:16]} Київ" if d else "немає дат"))
+        self.log(f"старт: {'DRY-RUN' if self.cfg['dry_run'] else 'РЕАЛЬНА ТОРГІВЛЯ'}, {self.cfg['symbol']} {'драбинка ' + str(int(self.cfg['margin_pct'] * 100)) + '%' if self.cfg.get('sizing') == 'ladder' else 'ризик ' + str(self.cfg['risk_pct']) + '%'}, max {self.cfg['max_qty']:g}, x{self.cfg['leverage']}, наступний NFP: " + (f"{d} о {fmt_ms(r)[11:16]} Київ" if d else "немає дат"))
         while not stopped():
             self.clock.maybe_resync()
             if os.path.exists(self.test_flag):
@@ -272,7 +276,7 @@ class NfpGold:
         has_pos = any(_f(x.get("positionAmt")) != 0 for x in pos)
         return balance, free, has_pos
 
-    def size(self, cfg, price, tag):
+    def size(self, cfg, price, tag, save_ladder=False):
         """qty = min(qty_risk, qty_margin, max_qty), вниз до кроку лота. Повертає (qty, problems)."""
         sym, problems = cfg["symbol"], []
         prec = int(self.contract.get("quantityPrecision", 6))
@@ -283,13 +287,27 @@ class NfpGold:
             self.log(f"{tag}: ключі BingX не задано — баланс невідомий")
             return None, ["ключі BingX не задано"], min_lot
         balance, free, has_pos = self._account(sym)
-        q_risk = balance * cfg["risk_pct"] / 100 / cfg["risk_per_oz_usd"]
         q_margin = free * cfg["leverage"] / price / 1.10
-        raw = min(q_risk, q_margin, cfg["max_qty"])
+        if cfg.get("sizing") == "ladder":
+            steps = sorted(float(x) for x in cfg["ladder_steps"])
+            base, st, note = ladder_eval(balance, steps, self._load(self.ladder_path, {}), float(cfg["step_down_dd_pct"]))
+            if save_ladder:
+                tmp = self.ladder_path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f: json.dump(st, f)
+                os.replace(tmp, self.ladder_path)
+            margin = base * cfg["margin_pct"]
+            q_main = margin * cfg["leverage"] / price
+            how = (f"драбинка: база {base:g}{' (' + note + ')' if note else ''}, маржа {margin:.2f}$ "
+                   f"({cfg['margin_pct'] * 100:g}%) x{cfg['leverage']} = {margin * cfg['leverage']:.2f}$ -> qty_ladder {q_main:.6f}")
+        else:
+            q_main = balance * cfg["risk_pct"] / 100 / cfg["risk_per_oz_usd"]
+            how = f"qty_risk {q_main:.6f} ({cfg['risk_pct']:g}% / {cfg['risk_per_oz_usd']:g}$/oz)"
+        raw = min(q_main, q_margin, cfg["max_qty"])
         qty = round(math.floor(raw / step + 1e-9) * step, prec)
-        self.log(f"{tag}: баланс {balance:,.2f}, вільно {free:,.2f}, ціна {price} | qty_risk {q_risk:.6f} "
-                 f"({cfg['risk_pct']:g}% / {cfg['risk_per_oz_usd']:g}$/oz), qty_margin {q_margin:.6f} (x{cfg['leverage']} /1.10), "
-                 f"max {cfg['max_qty']:g} -> qty {qty:.{prec}f} (крок {step:.{prec}f}, мін. лот {min_lot:.{prec}f})")
+        loss = qty * (cfg["emergency_sl_usd"] + 2) + qty * price * 2 * _f(self.contract.get("takerFeeRate"), 0.0005)
+        self.log(f"{tag}: баланс {balance:,.2f}, вільно {free:,.2f}, ціна {price} | {how}, qty_margin {q_margin:.6f} "
+                 f"(x{cfg['leverage']} /1.10), max {cfg['max_qty']:g} -> qty {qty:.{prec}f} (крок {step:.{prec}f}, "
+                 f"мін. лот {min_lot:.{prec}f}) | при стопі ~-{loss:.2f}$ ({loss / balance * 100 if balance else 0:.1f}% балансу)")
         if has_pos:
             problems.append(f"по {sym} вже є позиція іншої стратегії — не змішую")
         if qty < min_lot:
@@ -362,7 +380,7 @@ class NfpGold:
         # повторний розрахунок обсягу на T-2s
         problems, min_lot = [], 0
         try:
-            qty, problems, min_lot = self.size(cfg, ref or self.feed.last()[0], f"T-{cfg['ref_before_s']}s")
+            qty, problems, min_lot = self.size(cfg, ref or self.feed.last()[0], f"T-{cfg['ref_before_s']}s", save_ladder=not dry)
         except Exception as e:
             problems = [f"розрахунок обсягу: {e}"]
         if problems and not dry:

@@ -364,8 +364,15 @@ fun SettingsScreen() {
         Section("NFP Gold (XAUT на виході Non-Farm Payrolls)")
         ToggleRow("nfp_on", "Стратегія увімкнена", true)
         ToggleRow("nfp_dry_run", "Dry-run (без реальних ордерів)", true)
-        Field("nfp_risk_pct", "Ризик на угоду, % балансу", "3.0", number = true)
-        Field("nfp_risk_oz", "Ризик на 1 oz, $ (стоп + проковзування)", "27", number = true)
+        ToggleRow("nfp_ladder", "Обсяг драбинкою (як у ndscan)", true)
+        if (flag("nfp_ladder", true)) {
+            Field("nfp_margin_pct", "Маржа, частка бази драбинки (0.45 = 45%)", "0.45", number = true)
+            Field("nfp_ladder_steps", "Сходинки балансу, $", DEFAULT_LADDER)
+            Field("nfp_ladder_dd", "Відкат при просадці, %", "20", number = true)
+        } else {
+            Field("nfp_risk_pct", "Ризик на угоду, % балансу", "3.0", number = true)
+            Field("nfp_risk_oz", "Ризик на 1 oz, $ (стоп + проковзування)", "27", number = true)
+        }
         Field("nfp_max_qty", "Макс. обсяг, XAUT", "2", number = true)
         Field("nfp_leverage", "Плече", "20", number = true)
         Field("nfp_threshold", "Поріг руху, $", "3.0", number = true)
