@@ -120,6 +120,16 @@ def ladder_eval(bal, steps, st, dd_pct):
     return base, st, note
 
 
+def _nfp_pause(data_dir):
+    try:
+        from nfp_gold import nfp_pause_active
+        for d in (data_dir, os.path.dirname(os.path.abspath(data_dir))):   # моментум торгує з підтеки momentum/
+            if os.path.exists(os.path.join(d, "nfp_gold.json")): return nfp_pause_active(d)
+        return False
+    except Exception:
+        return False
+
+
 class Trader:
     def __init__(self, cfg_path, data_dir, log, window_h=6, eval_h=24, target=5, stop=3):
         cfg = json.load(open(cfg_path, encoding="utf-8-sig"))
@@ -233,6 +243,8 @@ class Trader:
     def on_signal(self, typ, symbol, dirn, sid):
         if not self.enabled or typ not in self.types or dirn not in ("LONG", "SHORT"): return
         tag = f"BingX {typ} {dirn} {symbol}"
+        if _nfp_pause(self.data_dir):
+            self.log(f"{tag}: [NFP Gold] пауза нових входів 15:20–15:32 (відкриті позиції не чіпаються) — пропуск"); return
         ev_key = f"{symbol}|{dirn}"
         if time.time() - self.last.get(ev_key, 0) < self.window_h * 3600:
             self.log(f"{tag}: та сама подія (<{self.window_h:g}г від попередньої угоди) — пропуск"); return

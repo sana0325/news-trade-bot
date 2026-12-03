@@ -44,8 +44,10 @@ DEFAULTS = {
 }
 PREP_BEFORE_S = 600
 RESYNC_S = 300
-JOURNAL_HEAD = ["date", "ref", "price_t3", "move", "side", "entry_fill", "sl_price", "exit_fill",
-                "entry_slippage", "pnl_usd", "fees", "status"]
+JOURNAL_HEAD = ["date", "mode", "ref", "price_t3", "move", "side", "qty", "entry_fill", "sl_price", "exit_fill",
+                "entry_slippage", "pnl_usd", "fees", "status", "error"]
+STALE_MS = 10_000          # немає угод у потоці за 10 с перед T-2s -> NFP пропускається
+ENTRY_CONFIRM_S = 2.0      # ордер на вхід має підтвердитися за 2 с, інакше — перевірка позиції через API
 
 
 def release_ms(date_str):
@@ -183,6 +185,7 @@ class NfpGold:
         self.clock = clock or ServerClock(self._server_time, self.log)
         self.feed = feed or TradeFeed(self.cfg["symbol"], self.log)
         self.done = set()      # дати, які вже відпрацьовано в цьому запуску
+        self.mode = "DRY"      # DRY / LIVE / TEST (реальний тест мінімальним лотом)
         self.hedge = False
         self.contract = {}
 
@@ -207,7 +210,12 @@ class NfpGold:
         except Exception: pass
 
     def _journal(self, **row):
+        row.setdefault("mode", self.mode)
         self.log("журнал nfp_journal.csv: " + ",".join(str(row.get(k, "")) for k in JOURNAL_HEAD))
+        if os.path.exists(self.journal):   # старий формат колонок -> архів, новий файл з новою шапкою
+            with open(self.journal, encoding="utf-8-sig") as f: head = f.readline().strip()
+            if head != ",".join(JOURNAL_HEAD):
+                os.replace(self.journal, self.journal.replace(".csv", f"_old_{int(time.time())}.csv"))
         new = not os.path.exists(self.journal)
         with open(self.journal, "a", newline="", encoding="utf-8-sig") as f:
             w = csv.DictWriter(f, JOURNAL_HEAD)
@@ -253,15 +261,20 @@ class NfpGold:
             time.sleep(1)
         self.feed.stop()
 
-    def run_test(self, stopped, threshold=None):
-        """Тест: реліз через 60 с, завжди dry-run. threshold — поріг лише для тесту (0 = гарантований «вхід»)."""
-        cfg = dict(self.load_cfg(), dry_run=True)
+    def run_test(self, stopped, threshold=None, delay_s=60, live_minlot=False):
+        """Тест: «реліз» через delay_s с. Без live_minlot — завжди dry-run.
+        threshold — поріг лише для тесту (0 = гарантований «вхід»); на реальний режим не впливає.
+        live_minlot — РЕАЛЬНИЙ повний цикл мінімальним лотом (тільки з threshold=0, підтвердження — у CLI)."""
+        cfg = dict(self.load_cfg(), dry_run=not live_minlot, _live_minlot=bool(live_minlot))
         if threshold is not None:
             cfg["threshold_usd"] = float(threshold)
             self.log(f"ТЕСТ: поріг для тесту {cfg['threshold_usd']:g}$ (реальний режим не змінюється)")
-        r = self.clock.now_ms() + 60_000
+        if live_minlot and (self.api is None or cfg["threshold_usd"] != 0):
+            self.log("ТЕСТ live-minlot: потрібні ключі BingX і --test-threshold 0 — скасовано"); return
+        r = self.clock.now_ms() + int(delay_s * 1000)
         d = "TEST-" + fmt_ms(r)[:10]
-        self.notify(f"ТЕСТ: реліз через 60 с ({fmt_ms(r)[11:23]} Київ за часом сервера), dry-run")
+        self.notify(f"ТЕСТ: реліз через {delay_s:g} с ({fmt_ms(r)[11:23]} Київ за часом сервера), "
+                    + ("РЕАЛЬНИЙ мінімальний лот" if live_minlot else "dry-run"))
         self.run_event(d, r, cfg, stopped)
 
     # ---- рахунок і розмір позиції ----
@@ -310,6 +323,9 @@ class NfpGold:
             how = f"qty_risk {q_main:.6f} ({cfg['risk_pct']:g}% / {cfg['risk_per_oz_usd']:g}$/oz)"
         raw = min(q_main, q_margin, cfg["max_qty"])
         qty = round(math.floor(raw / step + 1e-9) * step, prec)
+        if cfg.get("_live_minlot"):
+            how += f" | ТЕСТ live-minlot: беру мін. лот {min_lot:.{prec}f}"
+            qty = min_lot if q_margin >= min_lot else qty
         loss = qty * (cfg["emergency_sl_usd"] + 2) + qty * price * 2 * _f(self.contract.get("takerFeeRate"), 0.0005)
         self.log(f"{tag}: баланс {balance:,.2f}, вільно {free:,.2f}, ціна {price} | {how}, qty_margin {q_margin:.6f} "
                  f"(x{cfg['leverage']} /1.10), max {cfg['max_qty']:g} -> qty {qty:.{prec}f} (крок {step:.{prec}f}, "
@@ -368,12 +384,16 @@ class NfpGold:
     def run_event(self, d, r, cfg, stopped):
         cfg = dict(cfg)
         dry = cfg["dry_run"] or self.api is None
+        self.mode = "TEST" if cfg.get("_live_minlot") and not dry else ("DRY" if dry else "LIVE")
+        if not d.startswith("TEST"):
+            self.log(f"пауза інших стратегій {fmt_ms(r - PREP_BEFORE_S * 1000)[11:16]}–{fmt_ms(r + PAUSE_AFTER_S * 1000)[11:16]}"
+                     " (нові входи CEX_IN/CEX_OUT/FRESH_BUY/WATCH_OUT/MOMENTUM; відкриті позиції не чіпаються)")
         prep_at = r - PREP_BEFORE_S * 1000
         if self.clock.now_ms() < prep_at and not self.clock.sleep_until(prep_at, stopped): return
         qty, problems = self.prepare(cfg)
         if problems and not dry:
             self.notify(f"{d}: НЕ торгую — " + "; ".join(problems))
-            self._journal(date=d, status="no-trade: " + "; ".join(problems)); return
+            self._journal(date=d, status="no-trade", error="; ".join(problems)); return
         if problems:
             self.notify(f"{d}: ⚠️ DRY, попередження (у реальному режимі угоди не було б): " + "; ".join(problems))
         self.notify(f"{d}: готовий. Реліз {fmt_ms(r)[11:19]} Київ, {cfg['symbol']} qty {f'{qty:.6f}'.rstrip('0').rstrip('.') if qty is not None else '?'} x{cfg['leverage']}, "
@@ -383,6 +403,14 @@ class NfpGold:
         if not self.clock.sleep_until(t_ref + 200, stopped): return     # +200 мс: угода з T<=t_ref встигає прийти по WS
         ref, ref_t = self.feed.price_at(t_ref)
         self.log(f"REF @T-{cfg['ref_before_s']}s = {ref} (угода {fmt_ms(ref_t)[11:23] if ref_t else '—'})")
+        _, last_t = self.feed.last()
+        if not self.feed.connected or last_t is None or last_t < t_ref - STALE_MS:
+            why = (f"WebSocket {'відключено' if not self.feed.connected else 'на зв’язку'}, немає угод за "
+                   f"{STALE_MS // 1000} с перед T-{cfg['ref_before_s']}s")
+            if not dry:
+                self.notify(f"{d}: NFP пропущено — {why}")
+                self._journal(date=d, ref=ref or "", status="skip", error=why); return
+            self.log(f"⚠️ DRY: {why} (у реальному режимі NFP пропущено)")
         # повторний розрахунок обсягу на T-2s
         problems, min_lot = [], 0
         try:
@@ -391,7 +419,7 @@ class NfpGold:
             problems = [f"розрахунок обсягу: {e}"]
         if problems and not dry:
             self.notify(f"{d}: НЕ торгую — " + "; ".join(problems))
-            self._journal(date=d, ref=ref or "", status="no-trade: " + "; ".join(problems)); return
+            self._journal(date=d, ref=ref or "", status="no-trade", error="; ".join(problems)); return
         if dry:
             if problems: self.log("⚠️ DRY: " + "; ".join(problems))
             qty = self._dry_qty(cfg, qty, min_lot)
@@ -401,11 +429,11 @@ class NfpGold:
         tag = "DRY " if dry else ""
         if ref is None or p is None:
             self.notify(f"{d}: T+{cfg['decide_after_s']}s REF {ref}, ціна {p} — skip, немає ціни")
-            self._journal(date=d, ref=ref or "", price_t3=p or "", status=tag + "skip: no price"); return
+            self._journal(date=d, ref=ref or "", price_t3=p or "", status="skip", error="немає ціни"); return
         move = round(p - ref, 4)
         if abs(move) < cfg["threshold_usd"]:
             self.notify(f"{d}: T+{cfg['decide_after_s']}s REF {ref}, ціна {p}, рух {move:+.2f}$ — рішення: skip (< {cfg['threshold_usd']}$)")
-            self._journal(date=d, ref=ref, price_t3=p, move=move, status=tag + "skip"); return
+            self._journal(date=d, ref=ref, price_t3=p, move=move, qty=qty, status="skip"); return
         side = "BUY" if move > 0 else "SELL"
         if move == 0: self.log("рух 0$ (лише з тестовим порогом 0) — напрямок умовно SELL")
         self.notify(f"{d}: T+{cfg['decide_after_s']}s REF {ref}, ціна {p}, рух {move:+.2f}$ — рішення: вхід {side} {qty}"
@@ -428,16 +456,16 @@ class NfpGold:
         fee_rate = _f(self.contract.get("takerFeeRate"), 0.0005)
         fees = round((entry + exit_px) * q * fee_rate, 4)
         pnl = round((exit_px - entry) * sgn * q, 4)
-        status = "DRY SL" if hit is not None else "DRY closed T+60"
+        status = "SL" if hit is not None else "closed T+60"
         exit_side = "SELL" if side == "BUY" else "BUY"
         if hit is not None:
             self.log(f"[DRY] аварійний STOP_MARKET {exit_side} спрацював @ {sl} (ціна {hit})")
         else:
             self.log(f"[DRY] вихід T+{cfg['exit_after_s']}s: MARKET {exit_side} {q} reduceOnly @~{exit_px}; стоп {sl} знято")
-        self._journal(date=d, ref=ref, price_t3=p, move=move, side=side, entry_fill=entry, sl_price=sl,
-                      exit_fill=exit_px, entry_slippage=round((entry - p) * sgn, 4), pnl_usd=pnl, fees=fees, status=status)
-        self.notify(f"{d}: результат [DRY] {side} {q} {entry} → {exit_px}{' (аварійний SL)' if hit is not None else ''}: "
-                    f"PnL {pnl:+.2f}$, комісії ~{fees:.2f}$, нетто {pnl - fees:+.2f}$")
+        slip = round(entry - p, 4)
+        self._journal(date=d, ref=ref, price_t3=p, move=move, side=side, qty=q, entry_fill=entry, sl_price=sl,
+                      exit_fill=exit_px, entry_slippage=slip, pnl_usd=pnl, fees=fees, status=status)
+        self._result(side, q, entry, slip, exit_px, pnl, fees, "DRY")
 
     def _order(self, cfg, side, typ, close=False, stop_price=None, qty=None):
         """Ордер з урахуванням режиму позицій: one-way -> BOTH + reduceOnly; hedge -> LONG/SHORT (reduceOnly не приймається)."""
@@ -456,56 +484,109 @@ class NfpGold:
         r = self._signed("POST", "/openApi/swap/v2/trade/order", o) or {}
         return r.get("order", r)
 
-    def _fill(self, cfg, order_id):
-        """avgPrice / executedQty / commission ордера (кілька спроб — ринковий ордер виконується не миттєво)."""
-        for _ in range(10):
-            o = self._signed("GET", "/openApi/swap/v2/trade/order", {"symbol": cfg["symbol"], "orderId": order_id}) or {}
-            o = o.get("order", o)
-            if _f(o.get("avgPrice")) > 0 and o.get("status") in ("FILLED", "PARTIALLY_FILLED"):
-                return _f(o["avgPrice"]), _f(o.get("executedQty")), abs(_f(o.get("commission")))
-            time.sleep(0.3)
-        raise BingXError(f"ордер {order_id} не виконано")
+    def _result(self, side, qty, entry, slip, exit_px, pnl, fees, tag=""):
+        line = (f"РЕЗУЛЬТАТ{' [' + tag + ']' if tag else ''}: {side} {qty:g}, вхід {entry} (проковз. {slip:+g}), "
+                f"вихід {exit_px}, PnL {pnl:+.2f}$, комісія {fees:.2f}$")
+        self.log(line)
+        try: self.tg("🥇 NFP Gold " + line)
+        except Exception: pass
+
+    def _get_order(self, cfg, order_id):
+        o = self._signed("GET", "/openApi/swap/v2/trade/order", {"symbol": cfg["symbol"], "orderId": order_id}) or {}
+        return o.get("order", o)
+
+    def _fill(self, cfg, order_id, timeout_s=5.0):
+        """(avgPrice, executedQty, commission) або None, якщо за timeout_s не виконано."""
+        end = time.time() + timeout_s
+        while True:
+            try:
+                o = self._get_order(cfg, order_id)
+                if _f(o.get("avgPrice")) > 0 and o.get("status") in ("FILLED", "PARTIALLY_FILLED"):
+                    return _f(o["avgPrice"]), _f(o.get("executedQty")), abs(_f(o.get("commission")))
+            except BingXError as e:
+                self.log(f"запит ордера {order_id}: {e}")
+            if time.time() >= end: return None
+            time.sleep(0.25)
+
+    def _positions(self, cfg):
+        return [x for x in (self._signed("GET", "/openApi/swap/v2/user/positions", {"symbol": cfg["symbol"]}) or [])
+                if _f(x.get("positionAmt")) != 0]
+
+    def _open_orders(self, cfg):
+        o = self._signed("GET", "/openApi/swap/v2/trade/openOrders", {"symbol": cfg["symbol"]}) or {}
+        return o.get("orders", o) if isinstance(o, dict) else o
 
     def _emergency(self, cfg, why):
-        self.notify(f"АВАРІЯ: {why} — закриваю позицію по ринку і знімаю всі ордери")
+        self.notify(f"АВАРІЯ: {why} — закриваю позицію по ринку і знімаю всі ордери по {cfg['symbol']}")
         for path, method in (("/openApi/swap/v2/trade/closeAllPositions", "POST"), ("/openApi/swap/v2/trade/allOpenOrders", "DELETE")):
             for _ in range(3):
                 try: self._signed(method, path, {"symbol": cfg["symbol"]}); break
                 except Exception as e: self.log(f"{path}: {e}"); time.sleep(0.5)
 
+    def _verify_flat(self, cfg):
+        """Після виходу: позиція 0 і немає відкритих ордерів. Якщо щось лишилось — закрити/зняти, ПОМИЛКА в лог."""
+        for attempt in range(3):
+            try:
+                pos, orders = self._positions(cfg), self._open_orders(cfg) or []
+            except Exception as e:
+                self.log(f"ПОМИЛКА: перевірка після виходу не вдалася ({e})"); time.sleep(1); continue
+            if not pos and not orders:
+                self.log(f"перевірка після виходу: позиція по {cfg['symbol']} нульова, відкритих ордерів немає ✅")
+                return True
+            self.notify(f"ПОМИЛКА: після виходу лишилось — позицій {len(pos)}, ордерів {len(orders)}; закриваю/знімаю")
+            self._emergency(cfg, "залишки після виходу")
+            time.sleep(1)
+        self.notify(f"ПОМИЛКА: не вдалося підтвердити нульову позицію по {cfg['symbol']} — перевірте біржу вручну!")
+        return False
+
     def _trade(self, d, r, cfg, ref, p, move, side, stopped):
         sgn, close_side = (1, "SELL") if side == "BUY" else (-1, "BUY")
+        row = dict(date=d, ref=ref, price_t3=p, move=move, side=side, qty=cfg["qty"])
+        fees, entered = 0.0, False
         try:
-            o = self._order(cfg, side, "MARKET")
-        except Exception as e:
-            self.notify(f"{d}: вхід не вдався: {e}")
-            self._journal(date=d, ref=ref, price_t3=p, move=move, side=side, status=f"entry error: {e}")
-            # раптом ордер таки пройшов — перестраховка
-            self._emergency(cfg, "помилка під час входу"); return
-        row = dict(date=d, ref=ref, price_t3=p, move=move, side=side)
-        fees = 0.0
-        try:
-            oid = o.get("orderId") or o.get("orderID")
-            entry, filled, fee_in = self._fill(cfg, oid)
-            fees += fee_in
+            # 1) вхід; ордер має підтвердитися за 2 с, інакше — позиція через API
+            oid = None
+            try:
+                o = self._order(cfg, side, "MARKET")
+                oid = o.get("orderId") or o.get("orderID")
+            except Exception as e:
+                self.log(f"ордер на вхід: {e} — перевіряю позицію через API")
+            fill = self._fill(cfg, oid, ENTRY_CONFIRM_S) if oid else None
+            if fill:
+                entry, filled, fee_in = fill
+            else:
+                pos = self._positions(cfg)
+                if not pos:
+                    self.notify(f"{d}: вхід не підтвердився за {ENTRY_CONFIRM_S:g} с і позиції немає — угоди немає")
+                    row.update(status="no-entry", error="вхід не підтвердився, позиції немає")
+                    self._journal(**row); return
+                entry = _f(pos[0].get("avgPrice")); filled = sum(abs(_f(x.get("positionAmt"))) for x in pos)
+                fee_in = 0.0
+                self.log(f"вхід не підтвердився за {ENTRY_CONFIRM_S:g} с, але позиція є: {filled} @ {entry} — працюю за фактом")
+            entered, fees = True, fees + fee_in
             prec = int(self.contract.get("pricePrecision", 2))
             sl = round(entry - sgn * cfg["emergency_sl_usd"], prec)
-            so = self._order(cfg, close_side, "STOP_MARKET", close=True, stop_price=sl, qty=filled)
-            sl_id = so.get("orderId") or so.get("orderID")
-            row.update(entry_fill=entry, sl_price=sl, entry_slippage=round((entry - p) * sgn, 4))
-            self.log(f"вхід {side} {filled} @ {entry} (прослизання {row['entry_slippage']:+}), стоп {sl} [#{sl_id}]")
+            slip = round(entry - p, 4)
+            row.update(qty=filled, entry_fill=entry, sl_price=sl, entry_slippage=slip)
+            # 2) аварійний стоп; якщо не виставився — закрити одразу
+            try:
+                so = self._order(cfg, close_side, "STOP_MARKET", close=True, stop_price=sl, qty=filled)
+                sl_id = so.get("orderId") or so.get("orderID")
+                if not sl_id: raise BingXError("біржа не повернула orderId стопа")
+            except Exception as e:
+                raise RuntimeError(f"стоп не виставився ({e}) — закриваю одразу")
+            self.log(f"вхід {side} {filled} @ {entry} (проковз. {slip:+g}), стоп {sl} [#{sl_id}]")
+            # 3) вихід на T+60s
             if not self.clock.sleep_until(r + cfg["exit_after_s"] * 1000, stopped):
                 raise RuntimeError("зупинка застосунку під час угоди")
-            pos = self._signed("GET", "/openApi/swap/v2/user/positions", {"symbol": cfg["symbol"]}) or []
-            open_amt = sum(abs(_f(x.get("positionAmt"))) for x in pos)
-            if open_amt == 0:
-                # спрацював аварійний стоп
-                so2 = self._signed("GET", "/openApi/swap/v2/trade/order", {"symbol": cfg["symbol"], "orderId": sl_id}) or {}
-                so2 = so2.get("order", so2)
+            if not self._positions(cfg):
+                so2 = self._get_order(cfg, sl_id)
                 exit_px, fee_out, status = _f(so2.get("avgPrice")) or sl, abs(_f(so2.get("commission"))), "SL"
             else:
                 xo = self._order(cfg, close_side, "MARKET", close=True, qty=filled)
-                exit_px, _, fee_out = self._fill(cfg, xo.get("orderId") or xo.get("orderID"))
+                xf = self._fill(cfg, xo.get("orderId") or xo.get("orderID"), 5.0)
+                if not xf: raise RuntimeError("вихід T+60s не підтвердився")
+                exit_px, _, fee_out = xf
                 status = "closed T+60"
                 try: self._signed("DELETE", "/openApi/swap/v2/trade/order", {"symbol": cfg["symbol"], "orderId": sl_id})
                 except BingXError as e: self.log(f"зняття стопа: {e}")
@@ -513,16 +594,31 @@ class NfpGold:
             pnl = round((exit_px - entry) * sgn * filled, 4)
             row.update(exit_fill=exit_px, pnl_usd=pnl, fees=round(fees, 4), status=status)
             self._journal(**row)
-            self.notify(f"{d}: результат {side} {entry} → {exit_px} ({status}): PnL {pnl:+.2f}$, комісії {fees:.2f}$, "
-                        f"нетто {pnl - fees:+.2f}$")
+            self._result(side, filled, entry, slip, exit_px, pnl, fees, self.mode)
         except Exception as e:
             self._emergency(cfg, str(e)[:200])
-            row.update(fees=round(fees, 4), status=f"error: {str(e)[:150]} — закрито аварійно")
+            row.update(fees=round(fees, 4), status="error" if entered else "no-entry", error=str(e)[:200] + " — закрито аварійно")
             self._journal(**row)
         finally:
-            # гарантія: після виходу по символу не лишається ордерів
-            try: self._signed("DELETE", "/openApi/swap/v2/trade/allOpenOrders", {"symbol": cfg["symbol"]})
-            except Exception: pass
+            self._verify_flat(cfg)
+
+
+PAUSE_AFTER_S = 120
+
+
+def nfp_pause_active(data_dir, now=None):
+    """True з T-10хв до T+2хв у день NFP (15:20–15:32 Київ), якщо NFP Gold увімкнено. Для інших стратегій."""
+    try:
+        with open(os.path.join(data_dir, "nfp_gold.json"), encoding="utf-8-sig") as f: c = json.load(f)
+    except Exception:
+        c = {}
+    if not c.get("enabled", DEFAULTS["enabled"]): return False
+    now_ms = (now if now is not None else time.time()) * 1000
+    for d in c.get("nfp_dates", DEFAULTS["nfp_dates"]):
+        try: r = release_ms(d)
+        except Exception: continue
+        if r - PREP_BEFORE_S * 1000 <= now_ms <= r + PAUSE_AFTER_S * 1000: return True
+    return False
 
 
 def run_loop(data_dir, log, tg, stopped):
@@ -537,17 +633,29 @@ def run_loop(data_dir, log, tg, stopped):
 
 
 if __name__ == "__main__":
-    import argparse
+    import argparse, sys
     ap = argparse.ArgumentParser(description="NFP Gold")
     ap.add_argument("--dir", default=os.path.dirname(os.path.abspath(__file__)))
-    ap.add_argument("--test", action="store_true", help="реліз через 60 с, dry-run")
-    ap.add_argument("--test-threshold", type=float, default=None, help="поріг руху лише для тесту, напр. 0")
+    ap.add_argument("--test", action="store_true", help="те саме, що --test-in 60")
+    ap.add_argument("--test-in", type=float, default=None, help="тестовий «реліз» через N секунд (dry-run)")
+    ap.add_argument("--test-threshold", type=float, default=None, help="поріг руху лише для тесту, напр. 0 (за замовч. — з конфігу)")
+    ap.add_argument("--test-live-minlot", action="store_true",
+                    help="РЕАЛЬНИЙ повний цикл мінімальним лотом; лише з --test-in і --test-threshold 0, з підтвердженням")
     a = ap.parse_args()
+    if a.test and a.test_in is None: a.test_in = 60
     lg = lambda s: print(datetime.now().strftime("%H:%M:%S.%f")[:-3], s, flush=True)
+    if a.test_live_minlot:
+        if a.test_in is None or a.test_threshold != 0:
+            sys.exit("--test-live-minlot працює тільки разом з --test-in N і --test-threshold 0")
+        print("УВАГА: буде РЕАЛЬНА угода на BingX мінімальним лотом XAUT-USDT (плече x20, ISOLATED, стоп 25$, вихід T+60s).")
+        if input('Щоб продовжити, введіть "yes": ').strip().lower() != "yes":
+            sys.exit("Скасовано.")
     g = NfpGold(a.dir, lg, lambda t: None)
+    if a.test_live_minlot and g.api is None:
+        sys.exit(f"Немає ключів BingX у {g.keys_path}")
     g.clock.sync(); g.feed.start()
-    if a.test:
-        g.run_test(lambda: False, a.test_threshold)
+    if a.test_in is not None:
+        g.run_test(lambda: False, a.test_threshold, a.test_in, a.test_live_minlot)
         g.feed.stop()
     else:
         g.run_loop(lambda: False)
