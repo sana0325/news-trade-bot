@@ -44,7 +44,7 @@ chaquopy {
     defaultConfig {
         version = "3.11"
         buildPython("python3.11")
-        pip { install("requests") }
+        pip { install("requests"); install("websocket-client==1.8.0"); install("tzdata") }
     }
 }
 

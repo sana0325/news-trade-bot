@@ -1,0 +1,14 @@
+{
+ "enabled": false,
+ "symbol": "XAUT-USDT",
+ "qty": 2,
+ "leverage": 20,
+ "margin": "ISOLATED",
+ "ref_before_s": 2,
+ "decide_after_s": 3,
+ "threshold_usd": 3.0,
+ "emergency_sl_usd": 15,
+ "exit_after_s": 60,
+ "nfp_dates": ["2026-12-04", "2027-01-08", "2027-02-05", "2027-03-05"],
+ "dry_run": true
+}

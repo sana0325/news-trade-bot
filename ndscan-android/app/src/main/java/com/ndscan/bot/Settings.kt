@@ -20,6 +20,8 @@ val ENV_FIELDS = listOf(
 
 const val DEFAULT_RPCS = "https://bsc-rpc.publicnode.com,https://bsc.drpc.org,https://bsc-dataseed.bnbchain.org,https://bsc-dataseed1.defibit.io,https://bsc-dataseed1.ninicoin.io,https://binance.llamarpc.com"
 
+const val NFP_DATES_DEFAULT = "2026-12-04, 2027-01-08, 2027-02-05, 2027-03-05"
+
 const val DEFAULT_LADDER = "100, 140, 200, 280, 400, 560, 800, 1100"
 
 val SIGNAL_TYPES = listOf("CEX_IN", "CEX_OUT", "FRESH_BUY", "WATCH_OUT")
@@ -73,6 +75,27 @@ object Settings {
         ctx.assets.open("seed/cex_wallets.json").use { i -> File(dir, "cex_wallets.json").outputStream().use { i.copyTo(it) } }
     }
 
+    /** nfp_gold.json — секція налаштувань стратегії NFP Gold (решта параметрів — дефолти в nfp_gold.py). */
+    fun writeNfp(ctx: Context) {
+        val p = secure(ctx)
+        fun num(k: String, d: Double) = p.getString(k, null)?.trim()?.toDoubleOrNull() ?: d
+        val dates = JSONArray()
+        p.getString("nfp_dates", NFP_DATES_DEFAULT)!!.split(',', ' ', ';').map { it.trim() }
+            .filter { Regex("\\d{4}-\\d{2}-\\d{2}").matches(it) }.forEach { dates.put(it) }
+        File(ctx.filesDir, "nfp_gold.json").writeText(JSONObject()
+            .put("enabled", p.getBoolean("nfp_enabled", false))
+            .put("dry_run", p.getBoolean("nfp_dry_run", true))
+            .put("qty", num("nfp_qty", 2.0)).put("leverage", num("nfp_leverage", 20.0).toInt())
+            .put("threshold_usd", num("nfp_threshold", 3.0)).put("emergency_sl_usd", num("nfp_sl", 15.0))
+            .put("nfp_dates", dates).toString(1))
+    }
+
+    /** Кнопка «Тест NFP»: потік NFP Gold підхоплює файл і запускає dry-run з релізом через 60 с. */
+    fun requestNfpTest(ctx: Context) {
+        writeNfp(ctx)
+        File(ctx.filesDir, "nfp_test_request").writeText(System.currentTimeMillis().toString())
+    }
+
     /** tg.json і bingx_keys.json у filesDir — безпосередньо перед стартом Python. */
     fun writeBotFiles(ctx: Context) {
         val p = secure(ctx)
@@ -94,6 +117,7 @@ object Settings {
             .put("max_pos", num("mom_max_pos", 2.0).toInt())
             .put("tp_pct", num("mom_tp", 8.0)).put("sl_pct", num("mom_sl", 4.0)).put("eval_h", num("mom_eval_h", 12.0))
         File(dir, "momentum.json").writeText(mom.toString())
+        writeNfp(ctx)
         if (key.isEmpty()) { okx.delete(); return }
         val types = JSONArray()
         SIGNAL_TYPES.filter { p.getBoolean("bx_type_$it", true) }.forEach { types.put(it) }

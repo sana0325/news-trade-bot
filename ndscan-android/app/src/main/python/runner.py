@@ -14,6 +14,7 @@ _state = "stopped"     # stopped / running / restarting
 _started = 0.0
 _hb_thread = None
 _mom_thread = None
+_nfp_thread = None
 _alive_ts = 0.0        # для watchdog: потік живий, навіть якщо чекає перезапуску
 
 
@@ -43,7 +44,7 @@ def _sleep(sec):
 
 def run(data_dir, env_json, sink):
     """Блокує потік до stop(). sink.onLog(str) — рядки логу в UI."""
-    global _stop, _state, _started, _hb_thread, _alive_ts, _mom_thread
+    global _stop, _state, _started, _hb_thread, _alive_ts, _mom_thread, _nfp_thread
     _stop = False
     _started = time.time()
     _setup(data_dir, env_json)
@@ -53,6 +54,9 @@ def run(data_dir, env_json, sink):
     if _mom_thread is None or not _mom_thread.is_alive():
         _mom_thread = threading.Thread(target=_momentum, args=(data_dir, sink), daemon=True)
         _mom_thread.start()
+    if _nfp_thread is None or not _nfp_thread.is_alive():
+        _nfp_thread = threading.Thread(target=_nfp, args=(data_dir, sink), daemon=True)
+        _nfp_thread.start()
     while not _stop:
         m = None
         try:
@@ -86,6 +90,15 @@ def _momentum(data_dir, sink):
                           os.path.join(data_dir, "bingx_keys.json"), lambda: _stop)
     except BaseException:
         _log(_mod, sink, "[моментум] " + traceback.format_exc().strip().splitlines()[-1])
+
+
+def _nfp(data_dir, sink):
+    """NFP Gold в окремому потоці; не блокує ndscan і моментум."""
+    try:
+        import nfp_gold
+        nfp_gold.run_loop(data_dir, lambda line: _log(_mod, sink, line), lambda t: _tg(_mod, t), lambda: _stop)
+    except BaseException:
+        _log(_mod, sink, "[NFP Gold] " + traceback.format_exc().strip().splitlines()[-1])
 
 
 def stop():

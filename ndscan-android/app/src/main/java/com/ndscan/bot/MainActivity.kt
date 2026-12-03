@@ -361,6 +361,19 @@ fun SettingsScreen() {
         Field("mom_sl", "Стоп, %", "4", number = true)
         Field("mom_eval_h", "Вийти через, год", "12", number = true)
 
+        Section("NFP Gold (XAUT на виході Non-Farm Payrolls)")
+        ToggleRow("nfp_enabled", "Стратегія увімкнена", false)
+        ToggleRow("nfp_dry_run", "Dry-run (без реальних ордерів)", true)
+        Field("nfp_qty", "Обсяг, XAUT", "2", number = true)
+        Field("nfp_leverage", "Плече", "20", number = true)
+        Field("nfp_threshold", "Поріг руху, $", "3.0", number = true)
+        Field("nfp_sl", "Аварійний стоп, $", "15", number = true)
+        Field("nfp_dates", "Дати NFP (через кому)", NFP_DATES_DEFAULT)
+        OutlinedButton(onClick = {
+            Settings.requestNfpTest(ctx)
+            android.widget.Toast.makeText(ctx, "Тест NFP: «реліз» через 60 с після того, як бот це побачить (бот має бути запущений). Дивіться Лог.", android.widget.Toast.LENGTH_LONG).show()
+        }, modifier = Modifier.fillMaxWidth()) { Text("Тест NFP (dry-run, реліз через 60 с)") }
+
         Section("Сканер (змінні оточення ndscan)")
         ENV_FIELDS.forEach { (k, def) -> Field("env_$k", k, def, number = true) }
         Field("env_BSC_RPCS", "BSC RPC (через кому; свій ключ NodeReal/Ankr — першим)", DEFAULT_RPCS)
@@ -369,7 +382,8 @@ fun SettingsScreen() {
             p.edit().apply {
                 fields.forEach { (k, v) -> putString(k, v.trim()) }
                 flags.forEach { (k, v) -> putBoolean(k, v) }
-            }.apply()
+            }.commit()
+            Settings.writeNfp(ctx)   // NFP Gold перечитує конфіг щосекунди — без перезапуску бота
             saved = true
         }, modifier = Modifier.fillMaxWidth()) { Text("Зберегти") }
         if (saved) Text("Збережено. Діє після перезапуску бота (Стоп → Старт).", color = Green)

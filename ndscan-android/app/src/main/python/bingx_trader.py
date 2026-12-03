@@ -37,6 +37,7 @@ class BingX:
         self.k, self.s, self.demo = key, secret, demo
         self.base = self.DEMO if demo else self.LIVE
         self.S = requests.Session()
+        self.offset_ms = 0   # зсув до годинника сервера BingX (NFP Gold синхронізує)
 
     def req(self, method, path, params=None, auth=True):
         """Підпис: параметри за абеткою, key=value без кодування, HMAC-SHA256 hex; у URL кодуються лише JSON-значення."""
@@ -44,7 +45,7 @@ class BingX:
         for attempt in range(3):
             p = {k: v for k, v in (params or {}).items() if v is not None}
             if auth:
-                p["timestamp"] = int(time.time() * 1000)
+                p["timestamp"] = int(time.time() * 1000) + self.offset_ms
                 p["recvWindow"] = 5000
             items = sorted((k, str(v)) for k, v in p.items())
             raw = "&".join(f"{k}={v}" for k, v in items)
