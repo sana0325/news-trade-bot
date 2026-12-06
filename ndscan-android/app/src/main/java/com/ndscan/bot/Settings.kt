@@ -22,7 +22,7 @@ const val DEFAULT_RPCS = "https://bsc-rpc.publicnode.com,https://bsc.drpc.org,ht
 
 const val NFP_DATES_DEFAULT = "2026-12-04, 2027-01-08, 2027-02-05, 2027-03-05"
 
-const val DEFAULT_LADDER = "100, 140, 200, 280, 400, 560, 800, 1100"
+const val DEFAULT_LADDER = "100, 140, 200, 280, 400, 560, 800, 1100, 1500, 2100, 3000, 4200, 6000, 8000, 10000"
 
 val SIGNAL_TYPES = listOf("CEX_IN", "CEX_OUT", "FRESH_BUY", "WATCH_OUT")
 

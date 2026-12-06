@@ -36,7 +36,7 @@ KYIV = ZoneInfo("Europe/Kyiv")
 DEFAULTS = {
     "enabled": True, "symbol": "XAUT-USDT", "leverage": 20, "margin": "ISOLATED",
     "sizing": "ladder",            # ladder — драбинка як у ndscan; risk — від ризику risk_pct
-    "margin_pct": 0.45, "ladder_steps": [100, 140, 200, 280, 400, 560, 800, 1100], "step_down_dd_pct": 20.0,
+    "margin_pct": 0.45, "ladder_steps": [100, 140, 200, 280, 400, 560, 800, 1100, 1500, 2100, 3000, 4200, 6000, 8000, 10000], "step_down_dd_pct": 20.0,
     "risk_pct": 3.0, "risk_per_oz_usd": 27, "max_qty": 2,
     "ref_before_s": 2, "decide_after_s": 3, "threshold_usd": 3.0, "emergency_sl_usd": 25, "exit_after_s": 60,
     "nfp_dates": ["2026-12-04", "2027-01-08", "2027-02-05", "2027-03-05"],

@@ -13,7 +13,7 @@ bingx_trader — автоторгівля сигналами ndscan на BingX (
   "types": ["CEX_IN","CEX_OUT","FRESH_BUY","WATCH_OUT"],  # які сигнали торгувати (лонг і шорт)
   "auto_ladder": true,      # розгін «драбинкою»: маржа від балансу замість фіксованого trade_usd
   "margin_pct": 0.45,       # частка бази драбинки на одну угоду (маржа); notional = маржа * lever
-  "ladder_steps": [100, 140, 200, 280, 400, 560, 800, 1100],  # сходинки балансу USDT
+  "ladder_steps": [100, 140, 200, 280, 400, 560, 800, 1100, 1500, 2100, 3000, 4200, 6000, 8000, 10000],  # сходинки балансу USDT
   "step_down_dd_pct": 20.0  # просадка від сходинки або її піку -> база на сходинку нижче
 }
 Угоди: trades.json (відкриті), trades.csv (журнал: рядок OPEN при вході, CLOSE з PnL при виході).
@@ -83,7 +83,7 @@ def _f(x, default=0.0):
     except (TypeError, ValueError): return default
 
 
-DEFAULT_STEPS = [100, 140, 200, 280, 400, 560, 800, 1100]
+DEFAULT_STEPS = [100, 140, 200, 280, 400, 560, 800, 1100, 1500, 2100, 3000, 4200, 6000, 8000, 10000]
 
 
 def ladder_eval(bal, steps, st, dd_pct):
