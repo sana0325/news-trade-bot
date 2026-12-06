@@ -27,7 +27,10 @@ S = requests.Session()
 
 
 def _get(path, params=None):
-    r = S.get(BASE + path, params=params or {}, timeout=15).json()
+    for i in range(4):   # 100410 = ліміт запитів BingX («спробуйте пізніше») -> пауза і повтор
+        r = S.get(BASE + path, params=params or {}, timeout=15).json()
+        if str(r.get("code")) != "100410": break
+        time.sleep(2 * (i + 1))
     if r.get("code") not in (0, "0", None):
         raise RuntimeError(f"{path}: {r.get('code')} {r.get('msg')}")
     return r.get("data")
@@ -223,7 +226,7 @@ class Momentum:
         for sym, t in cands[:25]:
             try: res = evaluate(sym, t["chg"])
             except Exception as e: self.log(f"{sym}: {e}"); continue
-            time.sleep(0.3)
+            time.sleep(0.6)
             if not res: continue
             score, why, px = res
             if score < P["MIN_SCORE"]: continue
