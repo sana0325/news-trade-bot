@@ -31,10 +31,11 @@ import requests
 
 # ------------------------- НАЛАШТУВАННЯ -------------------------
 E = os.environ.get
-DEFAULT_RPCS = ["https://bsc-dataseed.bnbchain.org", "https://bsc-dataseed1.defibit.io", "https://bsc-rpc.publicnode.com",
-                "https://rpc.ankr.com/bsc", "https://binance.llamarpc.com"]
-# Список з автоперемиканням: базові RPC першими, далі додаткові з налаштувань (без повторів).
-RPCS = list(dict.fromkeys(DEFAULT_RPCS + [u.strip() for u in E("BSC_RPCS", "").split(",") if u.strip()]))
+# Головний RPC — NodeReal (ключ rpc_key з налаштувань застосунку, не в коді); запасний — publicnode.
+RPC_KEY = (E("RPC_KEY") or "").strip()
+RPC_MAIN = f"https://bsc-mainnet.nodereal.io/v1/{RPC_KEY}" if RPC_KEY else None
+RPC_BACKUP = "https://bsc-rpc.publicnode.com"
+RPCS = [u for u in (RPC_MAIN, RPC_BACKUP) if u]
 MIN_USD           = float(E("MIN_USD", 30000))          # мін. сума події, $
 MIN_PCT_MCAP      = float(E("MIN_PCT_MCAP", 0.5))       # або мін. % від капіталізації (але не менше $5K)
 MIN_MCAP          = float(E("MIN_MCAP", 15000000))      # мін. капіталізація токену, $ (якщо відома на DexScreener)
@@ -132,29 +133,47 @@ def get(url, **params):
             time.sleep(2)
 
 # ------------------------- RPC -------------------------
-_rpc_i = 0                 # робочий RPC: використовується першим, поки працює
 _rpc_lock = threading.Lock()
+RPC_STATS = {"nodereal": 0, "publicnode": 0, "nodereal_fail": 0, "publicnode_fail": 0, "since": time.time()}
+_rpc_last_note = 0.0
 def _host(u): return u.split("//")[-1].split("/")[0]
+
+def _rpc_call(url, method, params):
+    j = S.post(url, json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params}, timeout=10).json()
+    if "error" in j: raise RuntimeError(j["error"])
+    if "result" not in j or (j["result"] is None and method in ("eth_blockNumber", "eth_getLogs", "eth_call")):
+        raise RuntimeError("порожня відповідь")
+    return j["result"]
+
+def _count(k):
+    with _rpc_lock: RPC_STATS[k] += 1
+
 def rpc(method, params):
-    """Помилка (DNS, таймаут, порожня відповідь, error) -> одразу наступний RPC; кожне перемикання — у лог."""
-    global _rpc_i
+    """NodeReal -> (помилка) 1 повтор через 2 с -> publicnode. Кожен новий запит знову починається з NodeReal."""
+    global _rpc_last_note
     last = None
-    for _ in range(len(RPCS) * 2):
-        i = _rpc_i
-        url = RPCS[i % len(RPCS)]
-        try:
-            j = S.post(url, json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params}, timeout=10).json()
-            if "error" in j: raise RuntimeError(j["error"])
-            if "result" not in j or (j["result"] is None and method in ("eth_blockNumber", "eth_getLogs", "eth_call")):
-                raise RuntimeError("порожня відповідь")
-            return j["result"]
-        except Exception as e:
-            last = e
-            with _rpc_lock:
-                if _rpc_i == i:
-                    _rpc_i = i + 1
-                    log(f"RPC перемикання: {_host(url)} -> {_host(RPCS[_rpc_i % len(RPCS)])} ({method}: {str(e)[:90]})")
-    raise RuntimeError(f"RPC fail {method}: {last}")
+    if RPC_MAIN:
+        for attempt in range(2):
+            _count("nodereal")
+            try: return _rpc_call(RPC_MAIN, method, params)
+            except Exception as e:
+                last = e; _count("nodereal_fail")
+                if attempt == 0: time.sleep(2)
+        if time.time() - _rpc_last_note > 60:   # не частіше разу на хвилину
+            _rpc_last_note = time.time()
+            log(f"NodeReal не відповів ({method}: {str(last)[:90].replace(RPC_KEY, '***')}) — запит через publicnode")
+    _count("publicnode")
+    try: return _rpc_call(RPC_BACKUP, method, params)
+    except Exception as e:
+        _count("publicnode_fail")
+        msg = f"{last} / {e}" if last else str(e)
+        raise RuntimeError(f"RPC fail {method}: {msg}".replace(RPC_KEY or "\0", "***"))
+
+def rpc_stats_line():
+    with _rpc_lock:
+        s = dict(RPC_STATS); RPC_STATS.update(nodereal=0, publicnode=0, nodereal_fail=0, publicnode_fail=0, since=time.time())
+    return (f"RPC за {round((time.time() - s['since']) / 60)} хв: NodeReal {s['nodereal']} запитів (помилок {s['nodereal_fail']}), "
+            f"publicnode {s['publicnode']} (помилок {s['publicnode_fail']})")
 
 def eth_call(to, data): return rpc("eth_call", [{"to": to, "data": data}, "latest"])
 def word(data, i): return int(data[2 + 64 * i: 2 + 64 * (i + 1)], 16)
@@ -693,7 +712,8 @@ def scan():
         f"макро-подій у календарі: {len(MC.load_events(DIR))}")
     log(MC.LONG_SHORT_NOTE)
     tg(f"✅ ndscan запущено: {len(toks)} монет, стежу за сигналами")
-    span, ok_streak, t_lag, t_catch = 10, 0, time.time(), 0.0
+    span, ok_streak, t_lag, t_catch, t_rpcstat = 10, 0, time.time(), 0.0, time.time()
+    log(f"RPC: головний {'NodeReal' if RPC_MAIN else '— (ключ rpc_key не задано!)'}, запасний publicnode")
     rebuild = {"thread": None, "pools": None}
     def _rebuild():
         try: rebuild["pools"] = build_universe()
@@ -722,6 +742,7 @@ def scan():
                 last = to
                 ok_streak += 1
                 if ok_streak >= 30 and span < 20: span += 1; ok_streak = 0
+            if time.time() - t_rpcstat > 3600: log(rpc_stats_line()); t_rpcstat = time.time()
             if time.time() - t_lag > 600:
                 log(f"працюю: блок {last}, відставання {head - last}, діапазон {span}, у слежці {len(WATCH)}, депозитів {len(DEPOSITS)}")
                 t_lag = time.time()

@@ -66,8 +66,9 @@ object Settings {
     fun envJson(ctx: Context): String {
         val p = secure(ctx)
         val o = JSONObject()
-        for ((k, def) in ENV_FIELDS + ("BSC_RPCS" to DEFAULT_RPCS))
+        for ((k, def) in ENV_FIELDS)
             o.put(k, p.getString("env_$k", def)?.replace(" ", "")?.trim().takeUnless { it.isNullOrEmpty() } ?: def)
+        o.put("RPC_KEY", p.getString("rpc_key", "")!!.trim())   // ключ NodeReal — лише в зашифрованих налаштуваннях
         return o.toString()
     }
 
