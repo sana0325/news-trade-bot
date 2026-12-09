@@ -22,7 +22,9 @@ SHORT — дзеркально. Тільки сигнали, без торгів
 Telegram: файл tg.json поруч зі скриптом {"token": "...", "chat": "..."} (або змінні TG_TOKEN / TG_CHAT)
 Гаманці бірж: cex_wallets.json (перевір і доповнюй). Депозитні адреси бот вчить сам.
 """
-import csv, json, math, os, sys, time, re
+import csv, json, math, os, sys, time, re, threading
+from concurrent.futures import ThreadPoolExecutor
+import market_ctx as MC
 from datetime import datetime, timezone
 import requests
 
@@ -69,7 +71,8 @@ T_TRANSFER = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef
 ZERO = "0x" + "0" * 40
 SKIP_BASES = {"BTC","ETH","BNB","USDC","USDT","FDUSD","DAI","WBTC","WETH","XRP","SOL","DOGE",
               "ADA","TRX","LTC","BCH","DOT","LINK","AVAX","TON","SHIB","FIL","ETC","ATOM","NEAR"}
-DIRECTION = {"FRESH_BUY": "LONG", "CEX_OUT": "LONG", "CEX_IN": "SHORT", "WATCH_OUT": "SHORT", "MINT": "INFO"}
+DIRECTION = {"FRESH_BUY": "LONG", "CEX_OUT": "LONG", "CEX_IN": "SHORT", "WATCH_OUT": "SHORT", "MINT": "INFO",
+             "INST_IN": "SHORT", "INST_OUT": "LONG"}
 FAPI, DS = "https://fapi.binance.com", "https://api.dexscreener.com"
 S = requests.Session(); S.headers["User-Agent"] = "ndscan/2.2"
 
@@ -307,7 +310,14 @@ def tg(text):
 # ------------------------- СТАН -------------------------
 SIG_FIELDS = ["id", "time_utc", "type", "dir", "symbol", "fut", "level", "wallet", "counterparty", "usd",
               "pct_mcap", "n_wallets", "note", "fut_px", "px_1h", "oi_1h", "vol_x", "book_imb", "tx",
-              "outcome", "result_pct", "minutes"]
+              "outcome", "result_pct", "minutes"] + MC.EXTRA_FIELDS
+SKIP_FIELDS = SIG_FIELDS[:19] + MC.EXTRA_FIELDS + ["skip_reason"]
+F_SKIPPED = P("signals_skipped.csv")
+INST = MC.load_inst(DIR)               # інституційні гаманці: адреса -> власник
+_POOL = ThreadPoolExecutor(3)          # дані ринку для журналу — паралельно, щоб не гальмувати сканер/угоди
+_skip_lock = threading.Lock()
+try: MC.migrate_csv(F_SIGNALS, SIG_FIELDS)
+except Exception as _e: print("signals.csv: міграція колонок не вдалась:", _e)
 CEX = {k.lower(): v for k, v in load_json(F_CEX, {}).items() if k.startswith("0x")}
 DEPOSITS = load_json(F_DEPOSITS, {})   # deposit_addr -> exchange
 WATCH = load_json(F_WATCH, {})         # wallet -> {reason, symbol, token, ts}
@@ -336,7 +346,29 @@ def watch(wallet, reason, t):
     if wallet in CEX or wallet in DEPOSITS: return
     WATCH[wallet] = {"reason": reason, "symbol": t["symbol"], "token": t["token"], "ts": time.time()}
 
-ICON = {"FRESH_BUY": "👀", "CEX_OUT": "🏦", "CEX_IN": "📤", "WATCH_OUT": "🚨", "MINT": "🪙"}
+ICON = {"FRESH_BUY": "👀", "CEX_OUT": "🏦", "CEX_IN": "📤", "WATCH_OUT": "🚨", "MINT": "🪙", "INST_IN": "🏛📤", "INST_OUT": "🏛🏦"}
+
+def _extras(fut, ts):
+    d = MC.market(fut); d.update(MC.news(DIR, ts)); return d
+
+def _skip_write(reason, typ, t, wallet, usd, pct, txh, counterparty, note, source, ctx, fx, ts):
+    try: ex = fx.result(timeout=10) if fx else _extras(t["fut"], ts)
+    except Exception: ex = {}
+    row = dict(id=f"{int(ts)}_{typ}_{t['symbol']}", time_utc=datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+               type=typ, dir=DIRECTION.get(typ, ""), symbol=t["symbol"], fut=t["fut"], wallet=wallet,
+               counterparty=counterparty, usd=round(usd), pct_mcap=pct, note=note, tx=txh, source=source,
+               skip_reason=reason, **(ctx or {}), **ex)
+    with _skip_lock:
+        new = not os.path.exists(F_SKIPPED)
+        with open(F_SKIPPED, "a", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, SKIP_FIELDS)
+            if new: w.writeheader()
+            w.writerow({k: row.get(k, "") for k in SKIP_FIELDS})
+
+def skipped(reason, typ, t, wallet, usd, pct, txh, counterparty="", note="", source="", ctx=None, fx=None):
+    """Пропущений сигнал -> signals_skipped.csv (у фоні, на сканер і торгівлю не впливає)."""
+    try: _POOL.submit(_skip_write, reason, typ, t, wallet, usd, pct, txh, counterparty, note, source, ctx, fx, time.time())
+    except Exception: pass
 OKX_SYMS = None
 def load_okx_syms():
     """Монети з USDT-ф'ючерсами на BingX (публічний API, ключ не потрібен)."""
@@ -378,11 +410,12 @@ def signal_text(typ, t, dirn, level, usd, pct, note, wallets, tot, ctx, txh, wal
             f"1г {ctx['px_1h']}% | OI 1г {ctx['oi_1h']}% | обсяг x{ctx['vol_x']} | стакан bid/ask {ctx['book_imb']}\n"
             f"https://bscscan.com/tx/{txh}")
 
-def signal(typ, t, wallet, usd, pct, txh, counterparty="", note=""):
+def signal(typ, t, wallet, usd, pct, txh, counterparty="", note="", source=""):
     dirn = DIRECTION[typ]
     _, mcap = PRICES.get(t["token"], (0, 0))
     if dirn in ("LONG", "SHORT") and MIN_MCAP > 0 and mcap > 0 and mcap < MIN_MCAP:
         log(f"(мікро-капа) {typ} ${t['symbol']} mcap=${mcap / 1e6:.1f}M < ${MIN_MCAP / 1e6:g}M — пропускаю")
+        skipped("мікро-капа", typ, t, wallet, usd, pct, txh, counterparty, note, source)
         return
 
     ts = time.time(); key = f"{typ}|{t['token']}"
@@ -394,18 +427,21 @@ def signal(typ, t, wallet, usd, pct, txh, counterparty="", note=""):
     level = "CLUSTER" if len(wallets) >= 2 else "SINGLE"
 
     if ts - LAST_ALERT.get(key, 0) < COOLDOWN_MIN * 60 and not (level == "CLUSTER" and new_wallet):
-        log(f"(кулдаун) {typ} ${t['symbol']} ${usd:,.0f}"); return
+        log(f"(кулдаун) {typ} ${t['symbol']} ${usd:,.0f}")
+        skipped("кулдаун", typ, t, wallet, usd, pct, txh, counterparty, note, source); return
 
+    fx = _POOL.submit(_extras, t["fut"], ts)   # паралельно з fut_context
     ctx = fut_context(t["fut"])
 
     # Анти-памп захист для SHORT: не шортимо проти сильного висхідного розгону ціни або OI
     if dirn == "SHORT":
         if (ctx["px_1h"] is not None and ctx["px_1h"] > 1.0) or (ctx["oi_1h"] is not None and ctx["oi_1h"] > 2.0):
             log(f"(анти-памп) {typ} ${t['symbol']} px_1h={ctx['px_1h']}% oi_1h={ctx['oi_1h']}% — пропускаю")
+            skipped("анти-памп", typ, t, wallet, usd, pct, txh, counterparty, note, source, ctx, fx)
             return
 
     LAST_ALERT[key] = ts
-    ev_key = f"{t['symbol']}|{dirn}"
+    ev_key = f"{t['symbol']}|{dirn}" + ("|inst" if typ.startswith("INST") else "")   # INST не робить ПОВТОР для старих стратегій
     is_repeat = (dirn in ("LONG", "SHORT")) and (ts - EVENTS.get(ev_key, 0) < WINDOW_H * 3600)
     if dirn in ("LONG", "SHORT") and not is_repeat:
         EVENTS[ev_key] = ts
@@ -416,13 +452,16 @@ def signal(typ, t, wallet, usd, pct, txh, counterparty="", note=""):
                type=typ, dir=dirn, symbol=t["symbol"], fut=t["fut"], level=level, wallet=wallet,
                counterparty=counterparty, usd=round(usd), pct_mcap=pct, n_wallets=len(wallets),
                note=csv_note, tx=txh, **ctx)
+    try: ex = fx.result(timeout=1.5)
+    except Exception: ex = {}
+    row.update(ex, source=source)
     write_signal(row)
 
     # У трекер і в автоторгівлю відправляємо лише первинну подію (без повторів у межах WINDOW_H)
     if dirn != "INFO" and ctx["fut_px"] and not is_repeat:
         OPEN.append({"id": sid, "fut": t["fut"], "ts": ts, "px": ctx["fut_px"], "dir": dirn, "row": row})
         if TRADER:
-            try: TRADER.on_signal(typ, t["symbol"], dirn, sid)
+            try: TRADER.on_signal(typ, t["symbol"], dirn, sid, extra={k: row.get(k, "") for k in MC.EXTRA_FIELDS})
             except Exception as e: log(f"BingX помилка угоди {t['symbol']}: {e}")
 
     msg = signal_text(typ, t, dirn, level, usd, pct, note, wallets, tot, ctx, txh, wallet, ts, is_repeat)
@@ -491,10 +530,11 @@ def sweep_signal(lg, t, dep, ex, raw, usd, pct):
     """Свіп з нової депозитки -> сигнал на справжнього відправника, якщо депозит свіжий."""
     snd = trace_deposit(t["token"], dep, lg, raw)
     if snd:
-        hubs = [s for s in snd if is_hub(s)]
+        hubs = [s for s in snd if s not in INST and is_hub(s)]
         for s in hubs: snd.pop(s)
         if hubs and not snd:
-            log(f"(хаб) свіп ${t['symbol']} ${usd:,.0f} на {ex} від бота {hubs[0]} — пропускаю"); return
+            log(f"(хаб) свіп ${t['symbol']} ${usd:,.0f} на {ex} від бота {hubs[0]} — пропускаю")
+            skipped("хаб", "CEX_IN", t, hubs[0], usd, pct, lg["transactionHash"], ex, "свіп"); return
     if not snd:
         log(f"(старий свіп) ${t['symbol']} на {ex} — відправника не знайдено за {TRACE_BLOCKS} блоків, пропускаю")
         return
@@ -511,11 +551,12 @@ def sweep_signal(lg, t, dep, ex, raw, usd, pct):
             + (f", відправників {len(snd)}" if len(snd) > 1 else "") + ("; " + "; ".join(flags) if flags else ""))
     typ = "WATCH_OUT" if (main in WATCH and WATCH[main].get("token") == t["token"]) else "CEX_IN"
     if typ == "WATCH_OUT": note += f"; у слежці через {WATCH[main]['reason']}"
+    elif main in INST: typ, note = "INST_IN", f"{INST[main]}: {note}"
     key, now = f"{typ}|{t['token']}", time.time()
     for s, d in snd.items():
         if s != main: RECENT.setdefault(key, []).append([now, s, usd_of(t["token"], d["raw"], t["dec"])[0]])
     musd, mpct = usd_of(t["token"], snd[main]["raw"], t["dec"])
-    signal(typ, t, main, musd, mpct, snd[main]["tx"], counterparty=ex, note=note)
+    signal(typ, t, main, musd, mpct, snd[main]["tx"], counterparty=ex, note=note, source="inst" if typ == "INST_IN" else "")
 
 _not_dep = set()
 def handle_transfers(logs, toks):
@@ -539,6 +580,11 @@ def handle_transfers(logs, toks):
         elif frm == ZERO:
             watch(to, "MINT", t)
             signal("MINT", t, to, usd, pct, txh, note="мінт")
+        elif frm in INST and exch_of(to) and not exch_of(frm):
+            ex = exch_of(to)
+            signal("INST_IN", t, frm, usd, pct, txh, counterparty=ex, note=f"{INST[frm]}: завід на {ex}", source="inst")
+        elif frm in CEX and to in INST:
+            signal("INST_OUT", t, to, usd, pct, txh, counterparty=CEX[frm], note=f"{INST[to]}: вивід з {CEX[frm]}", source="inst")
         elif frm in WATCH and WATCH[frm].get("token") == tok and not exch_of(frm) and exch_of(to):
             where = exch_of(to)
             signal("WATCH_OUT", t, frm, usd, pct, txh, counterparty=where,
@@ -546,7 +592,8 @@ def handle_transfers(logs, toks):
         elif exch_of(to) and not exch_of(frm):
             ex = exch_of(to)
             if frm not in WATCH and is_hub(frm):
-                log(f"(хаб) завід ${t['symbol']} ${usd:,.0f} на {ex} від бота {frm} — пропускаю"); continue
+                log(f"(хаб) завід ${t['symbol']} ${usd:,.0f} на {ex} від бота {frm} — пропускаю")
+                skipped("хаб", "CEX_IN", t, frm, usd, pct, txh, ex, f"завід на {ex}"); continue
             signal("CEX_IN", t, frm, usd, pct, txh, counterparty=ex, note=f"завід на {ex}")
         elif frm in CEX and not exch_of(to):
             fresh, n = is_fresh_eoa(to)
@@ -621,6 +668,9 @@ def scan():
     t_prices = t_track = time.time()
     log(f"Старт v2.2. Монет: {len(toks)}, пулів: {len(pools)}, бірж. гаманців: {len(CEX)}, "
         f"депозитів: {len(DEPOSITS)}, у слежці: {len(WATCH)}")
+    log(f"INST: інституційних гаманців {len(INST)}, торгувати: {'так' if TRADER and {'INST_IN', 'INST_OUT'} & TRADER.types else 'ні (тільки запис)'}; "
+        f"макро-подій у календарі: {len(MC.load_events(DIR))}")
+    log(MC.LONG_SHORT_NOTE)
     tg(f"✅ ndscan запущено: {len(toks)} монет, стежу за сигналами")
     span, ok_streak, t_lag = 10, 0, time.time()
     while not STOP:

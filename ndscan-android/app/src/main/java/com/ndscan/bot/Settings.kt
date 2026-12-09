@@ -24,6 +24,12 @@ const val NFP_DATES_DEFAULT = "2026-12-04, 2027-01-08, 2027-02-05, 2027-03-05"
 
 const val DEFAULT_LADDER = "100, 140, 200, 280, 400, 560, 800, 1100, 1500, 2100, 3000, 4200, 6000, 8000, 10000"
 
+/** Інституційні гаманці (фонди, маркет-мейкери): рядок = "адреса власник". */
+const val INST_WALLETS_DEFAULT = "0xDBF5E9c5206d0dB70a90108bf936DA60221dC080 Wintermute\n0x0000006daea1723962647b7e189d311d757fb793 Wintermute\n0xddAcAd3B1edee8E2F5b2e84f658202534fcb0374 DWF Labs\n0xd4b69e8d62c880e9dd55d419d5e07435c3538342 DWF Labs\n0xf584F8728B874a6a5c7A8d4d387C9aae9172D621 Jump Trading\n0x6c73b1cA08bBC3F44340603b1Fb9E331C2ABaCa7 GSR Markets\n0x27ff78b98A8f0D3bc8735D9aD3a4AeC75dA1DA55 Flow Traders\n0x011d19410fc79f140c08ffa8301e4153f17f4e27 Amber Group\n0x0a293614cadc1b899ceb460d5d05a4afd881a9b5 Amber Group\n0x0ca23fa8804ec591cbb17c8b18b6e14c8be85088 Amber Group\n0x12b5c9191e186658841f2431943c47278f68e075 Amber Group\n0xa03d3cd7c02417893e144161a71654eedc578000 Amber Group\n0xb63c5883ebdb56dbf1381dbeb7b7ad8b7e40759d Amber Group\n0xcba0074a77a3ad623a80492bb1d8d932c62a8bab Amber Group\n0xe11970f2f3de9d637fb786f2d869f8fea44195ac Amber Group"
+
+/** Макро-календар, час Київ: рядок = "РРРР-ММ-ДД ГГ:ХХ НАЗВА". */
+const val MACRO_EVENTS_DEFAULT = "2026-12-09 21:00 FOMC\n2027-01-08 15:30 NFP\n2027-01-13 15:30 CPI\n2027-01-27 21:00 FOMC\n2027-02-05 15:30 NFP\n2027-02-11 15:30 CPI\n2027-03-05 15:30 NFP\n2027-03-10 15:30 CPI\n2027-03-17 20:00 FOMC"
+
 val SIGNAL_TYPES = listOf("CEX_IN", "CEX_OUT", "FRESH_BUY", "WATCH_OUT")
 
 /** Файли з assets/seed, які копіюються у filesDir при першому запуску (стан з ПК). */
@@ -73,6 +79,23 @@ object Settings {
         }
         // Список гаманців бірж — конфіг, а не вивчений стан: оновлюється разом із застосунком.
         ctx.assets.open("seed/cex_wallets.json").use { i -> File(dir, "cex_wallets.json").outputStream().use { i.copyTo(it) } }
+    }
+
+    /** inst_wallets.json і macro_events.json — з текстових полів налаштувань. */
+    fun writeInstAndMacro(ctx: Context) {
+        val p = secure(ctx)
+        val inst = JSONArray()
+        p.getString("inst_wallets", INST_WALLETS_DEFAULT)!!.lines().map { it.trim() }.filter { it.startsWith("0x") }.forEach { line ->
+            val parts = line.split(Regex("[\\s,;]+"), limit = 2)
+            inst.put(JSONObject().put("address", parts[0]).put("owner", parts.getOrElse(1) { "inst" }.trim()))
+        }
+        File(ctx.filesDir, "inst_wallets.json").writeText(JSONObject().put("inst_wallets", inst).toString(1))
+        val ev = JSONArray()
+        p.getString("macro_events", MACRO_EVENTS_DEFAULT)!!.lines().map { it.trim() }.filter { it.isNotEmpty() }.forEach { line ->
+            val parts = line.split(Regex("\\s+"), limit = 3)
+            if (parts.size >= 3) ev.put(JSONObject().put("time", parts[0] + " " + parts[1]).put("name", parts[2]))
+        }
+        File(ctx.filesDir, "macro_events.json").writeText(ev.toString(1))
     }
 
     /** nfp_gold.json — секція налаштувань стратегії NFP Gold (решта параметрів — дефолти в nfp_gold.py). */
@@ -125,10 +148,12 @@ object Settings {
             .put("max_pos", num("mom_max_pos", 2.0).toInt())
             .put("tp_pct", num("mom_tp", 8.0)).put("sl_pct", num("mom_sl", 4.0)).put("eval_h", num("mom_eval_h", 12.0))
         File(dir, "momentum.json").writeText(mom.toString())
+        writeInstAndMacro(ctx)
         writeNfp(ctx)
         if (key.isEmpty()) { okx.delete(); return }
         val types = JSONArray()
         SIGNAL_TYPES.filter { p.getBoolean("bx_type_$it", true) }.forEach { types.put(it) }
+        if (p.getBoolean("inst_trade", false)) { types.put("INST_IN"); types.put("INST_OUT") }
         okx.writeText(JSONObject()
             .put("key", key)
             .put("secret", p.getString("bx_secret", "")!!.trim())

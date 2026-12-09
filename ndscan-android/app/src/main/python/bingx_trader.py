@@ -25,6 +25,8 @@ from decimal import Decimal, ROUND_DOWN, ROUND_UP
 from urllib.parse import quote
 import requests
 
+EXTRA_FIELDS = ["source", "oi_bingx", "long_short", "funding_rate", "btc_vs_ema20_4h", "news_near", "news_event"]
+
 
 class BingXError(RuntimeError): pass
 
@@ -240,7 +242,7 @@ class Trader:
         ask = _f(d.get("askPrice", d.get("ask_price")))
         return bid, ask
 
-    def on_signal(self, typ, symbol, dirn, sid):
+    def on_signal(self, typ, symbol, dirn, sid, extra=None):
         if not self.enabled or typ not in self.types or dirn not in ("LONG", "SHORT"): return
         tag = f"BingX {typ} {dirn} {symbol}"
         if _nfp_pause(self.data_dir):
@@ -292,18 +294,24 @@ class Trader:
         self.trades[sym] = {
             "symbol": symbol, "sid": sid, "type": typ, "dir": dirn, "ts": time.time(),
             "px": ref_px, "sz": qty, "usd": actual_usd, "tp": tp, "sl": sl,
-            "posSide": pos_side, "ordId": str(r.get("orderID") or r.get("orderId") or "")
+            "posSide": pos_side, "ordId": str(r.get("orderID") or r.get("orderId") or ""), "extra": dict(extra or {})
         }
         self.last[ev_key] = time.time()
         self._save()
         self._csv(event="OPEN", time_utc=self._now(), symbol=symbol, type=typ, dir=dirn, sz=qty, usd=actual_usd,
-                  open_px=ref_px, tp=tp, sl=sl, signal_id=sid)
+                  open_px=ref_px, tp=tp, sl=sl, signal_id=sid, **(extra or {}))
         self.log(f"✅ {tag}: відкрито {qty:g} (~{actual_usd:g}$) по ~{ref_px} (спред {spread_pct:.2f}%) | TP {tp} SL {sl}")
 
     CSV_HEAD = ["event", "time_utc", "symbol", "type", "dir", "sz", "usd", "open_px", "tp", "sl",
-                "close_px", "pnl_usdt", "how", "minutes", "signal_id"]
+                "close_px", "pnl_usdt", "how", "minutes", "signal_id"] + EXTRA_FIELDS
 
     def _csv(self, **row):
+        if not getattr(self, "_migrated", False):   # старий trades.csv -> нова шапка, старі рядки зберігаються
+            self._migrated = True
+            try:
+                from market_ctx import migrate_csv
+                migrate_csv(self.f_csv, self.CSV_HEAD, "utf-8-sig")
+            except Exception as e: self.log(f"trades.csv: міграція колонок не вдалась: {e}")
         new = not os.path.exists(self.f_csv)
         with open(self.f_csv, "a", newline="", encoding="utf-8-sig") as f:
             w = csv.DictWriter(f, self.CSV_HEAD)
@@ -323,7 +331,7 @@ class Trader:
         except BingXError as e: self.log(f"BingX історія {sym}: {e}")
         self._csv(event="CLOSE", time_utc=self._now(), symbol=tr["symbol"], type=tr["type"], dir=tr["dir"], sz=tr["sz"],
                   usd=tr.get("usd", self.usd), open_px=tr["px"], tp=tr["tp"], sl=tr["sl"], close_px=close_px,
-                  pnl_usdt=pnl, how=how, minutes=round((time.time() - tr["ts"]) / 60), signal_id=tr["sid"])
+                  pnl_usdt=pnl, how=how, minutes=round((time.time() - tr["ts"]) / 60), signal_id=tr["sid"], **tr.get("extra", {}))
         self.log(f"💰 BingX {tr['symbol']} закрито ({how}): PnL {pnl} USDT")
 
     def _match(self, p, sym, tr):

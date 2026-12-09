@@ -307,10 +307,10 @@ fun SettingsScreen() {
     var confirmReal by remember { mutableStateOf(false) }
 
     @Composable
-    fun Field(k: String, label: String, def: String = "", secret: Boolean = false, number: Boolean = false) {
+    fun Field(k: String, label: String, def: String = "", secret: Boolean = false, number: Boolean = false, lines: Int = 1) {
         OutlinedTextField(
             value = str(k, def), onValueChange = { fields[k] = it; saved = false }, label = { Text(label) },
-            singleLine = true, modifier = Modifier.fillMaxWidth(),
+            singleLine = lines == 1, minLines = lines, modifier = Modifier.fillMaxWidth(),
             visualTransformation = if (secret) PasswordVisualTransformation() else androidx.compose.ui.text.input.VisualTransformation.None,
             keyboardOptions = KeyboardOptions(keyboardType = if (number) KeyboardType.Decimal else KeyboardType.Text),
         )
@@ -350,6 +350,15 @@ fun SettingsScreen() {
         Field("bx_max_spread", "Макс. спред, %", "1.0", number = true)
         Text("Які сигнали торгувати:")
         SIGNAL_TYPES.forEach { ToggleRow("bx_type_$it", it, true) }
+
+        Section("Інституційні гаманці (INST_IN / INST_OUT)")
+        ToggleRow("inst_trade", "INST торгувати (вимкнено — тільки записувати)", false)
+        Field("inst_wallets", "Адреси: рядок = «0x… Власник»", INST_WALLETS_DEFAULT, lines = 5)
+        Text("Ті самі правила й фільтри, що CEX_IN / CEX_OUT. Торгівля — лише якщо увімкнена автоторгівля BingX.",
+            color = Color.Gray, fontSize = 12.sp)
+
+        Section("Макро-календар (лише запис news_near ±60 хв)")
+        Field("macro_events", "Рядок = «РРРР-ММ-ДД ГГ:ХХ НАЗВА», час Київ", MACRO_EVENTS_DEFAULT, lines = 5)
 
         Section("Моментум-сканер (окремо від ndscan)")
         ToggleRow("mom_enabled", "Сканер увімкнено", true)
