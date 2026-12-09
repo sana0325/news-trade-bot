@@ -66,6 +66,7 @@ object PublicStore {
 
     private inline fun guard(name: String, f: () -> Unit) {
         try { f() } catch (e: Throwable) {
+            android.util.Log.e("PublicStore", "write $name", e)
             uris.remove(name)
             BotState.reportStorageError("Не вдалося записати Download/$DIR/$name: ${e.message ?: e.javaClass.simpleName}. Бот працює далі.")
         }
