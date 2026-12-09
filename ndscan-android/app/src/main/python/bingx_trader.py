@@ -25,6 +25,9 @@ from decimal import Decimal, ROUND_DOWN, ROUND_UP
 from urllib.parse import quote
 import requests
 
+CONFIRM_TYPES = {"CEX_IN", "CEX_OUT", "FRESH_BUY", "WATCH_OUT"}   # вхід з підтвердженням ціною
+CONFIRM_CHECKS_MIN = (60, 120, 180)
+CONFIRM_FIELDS = ["signal_time", "signal_px", "confirm_after_min", "entry_px"]
 EXTRA_FIELDS = ["source", "oi_bingx", "long_short", "funding_rate", "btc_vs_ema20_4h", "news_near", "news_event"]
 
 
@@ -153,6 +156,8 @@ class Trader:
         self.ladder = self._load(self.f_ladder, {})  # драбинка: пік, сходинка, рівень відновлення
         self.trades = self._load(self.f_open, {})   # symbol (BTC-USDT) -> trade
         self.last = self._load(self.f_last, {})     # "symbol|dir" -> ts останньої угоди
+        self.f_pending = os.path.join(data_dir, "pending_confirm.json")
+        self.pending = self._load(self.f_pending, {})   # "symbol|dir" -> сигнал, що чекає підтвердження ціною
         dual = self.api.req("GET", "/openApi/swap/v1/positionSide/dual") or {}
         self.hedge = str(dual.get("dualSidePosition")).lower() == "true"
         bal = self._balance_row()
@@ -244,6 +249,54 @@ class Trader:
 
     def on_signal(self, typ, symbol, dirn, sid, extra=None):
         if not self.enabled or typ not in self.types or dirn not in ("LONG", "SHORT"): return
+        if typ not in CONFIRM_TYPES:
+            return self._open(typ, symbol, dirn, sid, extra)
+        # Вхід з підтвердженням: запам'ятати ціну сигналу; перевірки через 60/120/180 хв (housekeep)
+        tag = f"BingX {typ} {dirn} {symbol}"
+        key = f"{symbol}|{dirn}"
+        if key in self.pending: self.log(f"{tag}: вже чекає підтвердження — пропуск"); return
+        c = self.inst.get(symbol)
+        if not c: self.log(f"{tag}: на BingX немає свопу — пропуск"); return
+        bid_px, ask_px = self._book(c["symbol"])
+        if not (bid_px and ask_px): self.log(f"{tag}: немає bid/ask — пропуск"); return
+        px = (bid_px + ask_px) / 2
+        self.pending[key] = {"typ": typ, "symbol": symbol, "dir": dirn, "sid": sid, "extra": dict(extra or {}),
+                             "ts": time.time(), "signal_px": px, "done": []}
+        self._atomic_dump(self.f_pending, self.pending)
+        self.log(f"⏳ {tag}: чекаю підтвердження ціною від {px:g} ({'нижче' if dirn == 'SHORT' else 'вище'}) "
+                 f"через {'/'.join(map(str, CONFIRM_CHECKS_MIN))} хв")
+
+    def _check_pending(self):
+        now = time.time()
+        for key, p in list(self.pending.items()):
+            age_min = (now - p["ts"]) / 60
+            due = [m for m in CONFIRM_CHECKS_MIN if m <= age_min and m not in p["done"]]
+            if not due: continue
+            m = due[-1]
+            p["done"] += due
+            tag = f"BingX {p['typ']} {p['dir']} {p['symbol']}"
+            c = self.inst.get(p["symbol"])
+            try: bid_px, ask_px = self._book(c["symbol"]) if c else (0, 0)
+            except BingXError as e: self.log(f"{tag}: ціна недоступна ({e})"); bid_px = ask_px = 0
+            px = (bid_px + ask_px) / 2 if bid_px and ask_px else None
+            ok = px is not None and (px < p["signal_px"] if p["dir"] == "SHORT" else px > p["signal_px"])
+            conf = {"signal_time": datetime.fromtimestamp(p["ts"], timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+                    "signal_px": p["signal_px"], "confirm_after_min": m}
+            if ok:
+                self.pending.pop(key)
+                self.log(f"✅ {tag}: підтвердження на {m} хв: ціна {px:g} {'<' if p['dir'] == 'SHORT' else '>'} {p['signal_px']:g} — вхід")
+                try: self._open(p["typ"], p["symbol"], p["dir"], p["sid"], p["extra"], conf)
+                except Exception as e: self.log(f"{tag}: помилка входу: {e}")
+            elif m >= CONFIRM_CHECKS_MIN[-1]:
+                self.pending.pop(key)
+                self.log(f"{tag}: не підтвердилось за {m} хв (ціна {px} проти {p['signal_px']:g}) — SKIPPED_NOCONFIRM")
+                self._csv(event="SKIPPED_NOCONFIRM", time_utc=self._now(), symbol=p["symbol"], type=p["typ"], dir=p["dir"],
+                          signal_id=p["sid"], close_px=px if px is not None else "", **conf, **p["extra"])
+            else:
+                self.log(f"{tag}: {m} хв — ще не підтверджено (ціна {px} проти {p['signal_px']:g}), чекаю далі")
+        self._atomic_dump(self.f_pending, self.pending)
+
+    def _open(self, typ, symbol, dirn, sid, extra=None, conf=None):
         tag = f"BingX {typ} {dirn} {symbol}"
         if _nfp_pause(self.data_dir):
             self.log(f"{tag}: [NFP Gold] пауза нових входів 15:20–15:32 (відкриті позиції не чіпаються) — пропуск"); return
@@ -294,16 +347,17 @@ class Trader:
         self.trades[sym] = {
             "symbol": symbol, "sid": sid, "type": typ, "dir": dirn, "ts": time.time(),
             "px": ref_px, "sz": qty, "usd": actual_usd, "tp": tp, "sl": sl,
-            "posSide": pos_side, "ordId": str(r.get("orderID") or r.get("orderId") or ""), "extra": dict(extra or {})
+            "posSide": pos_side, "ordId": str(r.get("orderID") or r.get("orderId") or ""), "extra": dict(extra or {}),
+            "conf": dict(conf or {}, entry_px=ref_px) if conf else {}
         }
         self.last[ev_key] = time.time()
         self._save()
         self._csv(event="OPEN", time_utc=self._now(), symbol=symbol, type=typ, dir=dirn, sz=qty, usd=actual_usd,
-                  open_px=ref_px, tp=tp, sl=sl, signal_id=sid, **(extra or {}))
+                  open_px=ref_px, tp=tp, sl=sl, signal_id=sid, **(extra or {}), **(dict(conf, entry_px=ref_px) if conf else {}))
         self.log(f"✅ {tag}: відкрито {qty:g} (~{actual_usd:g}$) по ~{ref_px} (спред {spread_pct:.2f}%) | TP {tp} SL {sl}")
 
     CSV_HEAD = ["event", "time_utc", "symbol", "type", "dir", "sz", "usd", "open_px", "tp", "sl",
-                "close_px", "pnl_usdt", "how", "minutes", "signal_id"] + EXTRA_FIELDS
+                "close_px", "pnl_usdt", "how", "minutes", "signal_id"] + EXTRA_FIELDS + CONFIRM_FIELDS
 
     def _csv(self, **row):
         if not getattr(self, "_migrated", False):   # старий trades.csv -> нова шапка, старі рядки зберігаються
@@ -334,7 +388,7 @@ class Trader:
         except BingXError as e: self.log(f"BingX історія {sym}: {e}")
         self._csv(event="CLOSE", time_utc=self._now(), symbol=tr["symbol"], type=tr["type"], dir=tr["dir"], sz=tr["sz"],
                   usd=tr.get("usd", self.usd), open_px=tr["px"], tp=tr["tp"], sl=tr["sl"], close_px=close_px,
-                  pnl_usdt=pnl, how=how, minutes=round((time.time() - tr["ts"]) / 60), signal_id=tr["sid"], **tr.get("extra", {}))
+                  pnl_usdt=pnl, how=how, minutes=round((time.time() - tr["ts"]) / 60), signal_id=tr["sid"], **tr.get("extra", {}), **tr.get("conf", {}))
         self.log(f"💰 BingX {tr['symbol']} закрито ({how}): PnL {pnl} USDT")
 
     def _match(self, p, sym, tr):
@@ -343,6 +397,9 @@ class Trader:
         return p.get("positionSide") == tr.get("posSide")
 
     def housekeep(self):
+        if self.pending:
+            try: self._check_pending()
+            except Exception as e: self.log(f"BingX підтвердження: {e}")
         if not self.trades: return
         positions = self.api.req("GET", "/openApi/swap/v2/user/positions") or []
         for sym, tr in list(self.trades.items()):
