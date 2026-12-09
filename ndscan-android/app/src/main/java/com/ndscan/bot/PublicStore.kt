@@ -23,7 +23,8 @@ object PublicStore {
     const val LOG = "ndscan_log.txt"
     private const val MAX_LOG_BYTES = 20L * 1024 * 1024
     private const val KEEP_OLD_LOGS = 10
-    private val KYIV: ZoneId = ZoneId.of("Europe/Kyiv")
+    // Старі Android знають лише «Europe/Kiev»
+    private val KYIV: ZoneId = try { ZoneId.of("Europe/Kyiv") } catch (e: Exception) { ZoneId.of("Europe/Kiev") }
     private val TS = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
     private val REL = Environment.DIRECTORY_DOWNLOADS + "/" + DIR + "/"
 
