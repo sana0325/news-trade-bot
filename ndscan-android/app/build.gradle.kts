@@ -16,7 +16,8 @@ android {
         targetSdk = 35
         versionCode = (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInt()
         versionName = "1.0.${System.getenv("GITHUB_RUN_NUMBER") ?: "0"}"
-        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
+        // -PemuTest: збірка під x86_64 лише для тесту на емуляторі в CI (реліз — ARM, як і було)
+        ndk { abiFilters += if (project.hasProperty("emuTest")) listOf("x86_64") else listOf("arm64-v8a", "armeabi-v7a") }
     }
 
     signingConfigs {

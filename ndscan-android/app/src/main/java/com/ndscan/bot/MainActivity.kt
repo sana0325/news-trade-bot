@@ -55,6 +55,8 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         firstRun()
+        if (android.os.Build.VERSION.SDK_INT < 29 && checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) != android.content.pm.PackageManager.PERMISSION_GRANTED)
+            requestPermissions(arrayOf(android.Manifest.permission.WRITE_EXTERNAL_STORAGE), 7)   // Download/ndscan на Android 8–9
         setContent {
             MaterialTheme(colorScheme = darkColorScheme(primary = Green, background = Color(0xFF0E1116), surface = Color(0xFF161B22))) {
                 Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) { AppScreen() }
@@ -166,12 +168,19 @@ private fun duration(ms: Long): String {
 fun LogScreen() {
     val ctx = LocalContext.current
     val lines by BotState.log.collectAsStateWithLifecycle()
+    val storageError by BotState.storageError.collectAsStateWithLifecycle()
     val list = rememberLazyListState()
     LaunchedEffect(lines.size) { if (lines.isNotEmpty()) list.scrollToItem(lines.size - 1) }
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.fillMaxWidth().padding(8.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
             Text("Останні ${lines.size} рядків", color = Color.Gray, fontSize = 13.sp)
-            Button(onClick = { shareLog(ctx) }) { Text("Поділитися логом") }
+            Button(onClick = { shareLog(ctx) }) { Text("Поділитися логами") }
+        }
+        storageError?.let { err ->
+            Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("⚠️ $err", Modifier.weight(1f), color = Color(0xFFE57373), fontSize = 12.sp)
+                TextButton(onClick = { BotState.dismissStorageError() }) { Text("OK") }
+            }
         }
         if (lines.isEmpty()) Text("Лог з’явиться після старту бота. Повний лог — кнопка «Поділитися».",
             Modifier.padding(16.dp), color = Color.Gray)
@@ -182,6 +191,14 @@ fun LogScreen() {
 }
 
 private fun shareLog(ctx: android.content.Context) {
+    // Постійні файли з Download/ndscan: trades.csv і ndscan_log.txt
+    val uris = ArrayList(listOf("trades.csv", PublicStore.LOG).mapNotNull { PublicStore.uriFor(it) })
+    if (uris.isNotEmpty()) {
+        ctx.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+            type = "text/*"; putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris); addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }, "Поділитися логами"))
+        return
+    }
     val dir = ctx.filesDir
     val parts = listOf("log.txt.2", "log.txt.1", "log.txt").map { File(dir, it) }.filter { it.exists() }
     if (parts.isEmpty()) return

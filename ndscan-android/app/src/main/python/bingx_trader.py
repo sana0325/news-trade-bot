@@ -317,6 +317,9 @@ class Trader:
             w = csv.DictWriter(f, self.CSV_HEAD)
             if new: w.writeheader()
             w.writerow({k: row.get(k, "") for k in self.CSV_HEAD})
+        try:
+            import pubsink; pubsink.csv_row("trades.csv", self.CSV_HEAD, row)   # копія в Download/ndscan
+        except Exception: pass
 
     @staticmethod
     def _now(): return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")

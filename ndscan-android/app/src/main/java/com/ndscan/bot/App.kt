@@ -20,6 +20,10 @@ class App : Application() {
     override fun onCreate() {
         super.onCreate()
         if (!Python.isStarted()) Python.start(AndroidPlatform(this))
+        PublicStore.init(this)
+        val ver = try { packageManager.getPackageInfo(packageName, 0).versionName } catch (e: Exception) { "?" }
+        PublicStore.append(PublicStore.LOG, "${PublicStore.kyivNow()} === START ndscan v$ver ===\n")
+        BotState.setLog(PublicStore.tail(PublicStore.LOG, BotState.MAX_LOG))
         BotService.createChannels(this)
         WorkManager.getInstance(this).enqueueUniquePeriodicWork(
             "watchdog", ExistingPeriodicWorkPolicy.UPDATE,

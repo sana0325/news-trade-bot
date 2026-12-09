@@ -48,6 +48,9 @@ def run(data_dir, env_json, sink):
     _stop = False
     _started = time.time()
     _setup(data_dir, env_json)
+    try:
+        import pubsink; pubsink.SINK = sink   # CSV-журнали -> Download/ndscan
+    except Exception: pass
     if _hb_thread is None or not _hb_thread.is_alive():
         _hb_thread = threading.Thread(target=_heartbeat_loop, daemon=True)
         _hb_thread.start()

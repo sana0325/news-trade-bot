@@ -25,6 +25,7 @@ Telegram: файл tg.json поруч зі скриптом {"token": "...", "ch
 import csv, json, math, os, sys, time, re, threading
 from concurrent.futures import ThreadPoolExecutor
 import market_ctx as MC
+import pubsink
 from datetime import datetime, timezone
 import requests
 
@@ -312,6 +313,7 @@ SIG_FIELDS = ["id", "time_utc", "type", "dir", "symbol", "fut", "level", "wallet
               "pct_mcap", "n_wallets", "note", "fut_px", "px_1h", "oi_1h", "vol_x", "book_imb", "tx",
               "outcome", "result_pct", "minutes"] + MC.EXTRA_FIELDS
 SKIP_FIELDS = SIG_FIELDS[:19] + MC.EXTRA_FIELDS + ["skip_reason"]
+PUB_SIG_FIELDS = SIG_FIELDS + ["skip_reason"]   # Download/ndscan/signals.csv: і прийняті, і пропущені
 F_SKIPPED = P("signals_skipped.csv")
 INST = MC.load_inst(DIR)               # інституційні гаманці: адреса -> власник
 _POOL = ThreadPoolExecutor(3)          # дані ринку для журналу — паралельно, щоб не гальмувати сканер/угоди
@@ -341,6 +343,7 @@ def write_signal(row):
         w = csv.DictWriter(f, SIG_FIELDS)
         if new: w.writeheader()
         w.writerow({k: row.get(k, "") for k in SIG_FIELDS})
+    pubsink.csv_row("signals.csv", PUB_SIG_FIELDS, row)
 
 def watch(wallet, reason, t):
     if wallet in CEX or wallet in DEPOSITS: return
@@ -364,6 +367,7 @@ def _skip_write(reason, typ, t, wallet, usd, pct, txh, counterparty, note, sourc
             w = csv.DictWriter(f, SKIP_FIELDS)
             if new: w.writeheader()
             w.writerow({k: row.get(k, "") for k in SKIP_FIELDS})
+    pubsink.csv_row("signals.csv", PUB_SIG_FIELDS, row)
 
 def skipped(reason, typ, t, wallet, usd, pct, txh, counterparty="", note="", source="", ctx=None, fx=None):
     """Пропущений сигнал -> signals_skipped.csv (у фоні, на сканер і торгівлю не впливає)."""

@@ -221,6 +221,9 @@ class NfpGold:
             w = csv.DictWriter(f, JOURNAL_HEAD)
             if new: w.writeheader()
             w.writerow({k: row.get(k, "") for k in JOURNAL_HEAD})
+        try:
+            import pubsink; pubsink.csv_row("nfp_journal.csv", JOURNAL_HEAD, row)   # копія в Download/ndscan
+        except Exception: pass
 
     def _signed(self, method, path, params):
         """Підписаний запит з часом сервера (зсув годинника), через існуючий клієнт BingX."""
