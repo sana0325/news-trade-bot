@@ -31,9 +31,10 @@ import requests
 
 # ------------------------- НАЛАШТУВАННЯ -------------------------
 E = os.environ.get
-RPCS = [u for u in E("BSC_RPCS", "https://bsc-rpc.publicnode.com,https://bsc.drpc.org,"
-                          "https://bsc-dataseed.bnbchain.org,https://bsc-dataseed1.defibit.io,"
-                          "https://bsc-dataseed1.ninicoin.io,https://binance.llamarpc.com").split(",") if u]
+DEFAULT_RPCS = ["https://bsc-dataseed.bnbchain.org", "https://bsc-dataseed1.defibit.io", "https://bsc-rpc.publicnode.com",
+                "https://rpc.ankr.com/bsc", "https://binance.llamarpc.com"]
+# Список з автоперемиканням: базові RPC першими, далі додаткові з налаштувань (без повторів).
+RPCS = list(dict.fromkeys(DEFAULT_RPCS + [u.strip() for u in E("BSC_RPCS", "").split(",") if u.strip()]))
 MIN_USD           = float(E("MIN_USD", 30000))          # мін. сума події, $
 MIN_PCT_MCAP      = float(E("MIN_PCT_MCAP", 0.5))       # або мін. % від капіталізації (але не менше $5K)
 MIN_MCAP          = float(E("MIN_MCAP", 15000000))      # мін. капіталізація токену, $ (якщо відома на DexScreener)
@@ -45,7 +46,7 @@ TARGET_PCT        = float(E("TARGET_PCT", 5))
 STOP_PCT          = float(E("STOP_PCT", 3))
 EVAL_H            = float(E("EVAL_H", 24))
 POLL_SEC          = float(E("POLL_SEC", 4))
-MAX_LAG           = int(E("MAX_LAG", 600))              # якщо відстали більше — перестрибуємо
+MAX_LAG           = int(E("MAX_LAG", 2000))             # відставання до N блоків дочитуємо; більше — перестрибуємо
 ADDR_CHUNK        = int(E("ADDR_CHUNK", 10))            # publicnode дозволяє макс 10 адрес у запиті
 COOLDOWN_MIN      = float(E("COOLDOWN_MIN", 30))        # не дублювати однаковий сигнал по монеті частіше
 TRACE_BLOCKS      = int(E("TRACE_BLOCKS", 40000))       # свіп з нової депозитки: скільки блоків назад шукати депозит
@@ -131,18 +132,28 @@ def get(url, **params):
             time.sleep(2)
 
 # ------------------------- RPC -------------------------
-_rpc_i = 0
+_rpc_i = 0                 # робочий RPC: використовується першим, поки працює
+_rpc_lock = threading.Lock()
+def _host(u): return u.split("//")[-1].split("/")[0]
 def rpc(method, params):
+    """Помилка (DNS, таймаут, порожня відповідь, error) -> одразу наступний RPC; кожне перемикання — у лог."""
     global _rpc_i
     last = None
     for _ in range(len(RPCS) * 2):
-        url = RPCS[_rpc_i % len(RPCS)]
+        i = _rpc_i
+        url = RPCS[i % len(RPCS)]
         try:
             j = S.post(url, json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params}, timeout=10).json()
             if "error" in j: raise RuntimeError(j["error"])
+            if "result" not in j or (j["result"] is None and method in ("eth_blockNumber", "eth_getLogs", "eth_call")):
+                raise RuntimeError("порожня відповідь")
             return j["result"]
         except Exception as e:
-            last = e; _rpc_i += 1
+            last = e
+            with _rpc_lock:
+                if _rpc_i == i:
+                    _rpc_i = i + 1
+                    log(f"RPC перемикання: {_host(url)} -> {_host(RPCS[_rpc_i % len(RPCS)])} ({method}: {str(e)[:90]})")
     raise RuntimeError(f"RPC fail {method}: {last}")
 
 def eth_call(to, data): return rpc("eth_call", [{"to": to, "data": data}, "latest"])
@@ -205,12 +216,15 @@ def build_universe():
         if n % 50 == 0: log(f"  {n}/{len(futs)} перевірено, пулів: {len(pools)}")
     decs = {}
     for pa, d in list(pools.items()):
-        try:
-            d["is0"] = ("0x" + eth_call(pa, "0x0dfe1681")[-40:]).lower() == d["token"]
-            if d["token"] not in decs: decs[d["token"]] = int(eth_call(d["token"], "0x313ce567"), 16)
-            d["dec"] = decs[d["token"]]
-        except Exception as e:
-            log("пул пропущено", pa, e); pools.pop(pa)
+        for attempt in range(3):   # не вдалось — повтор з іншим RPC (rpc() вже перемкнувся), лише потім пропуск
+            try:
+                d["is0"] = ("0x" + eth_call(pa, "0x0dfe1681")[-40:]).lower() == d["token"]
+                if d["token"] not in decs: decs[d["token"]] = int(eth_call(d["token"], "0x313ce567"), 16)
+                d["dec"] = decs[d["token"]]
+                break
+            except Exception as e:
+                if attempt < 2: log(f"пул {pa}: повтор з іншим RPC ({str(e)[:80]})"); time.sleep(2)
+                else: log("пул пропущено", pa, e); pools.pop(pa)
     save_json(F_UNIVERSE, {"ts": time.time(), "pools": pools})
     log(f"Готово: {len(decs)} монет, {len(pools)} пулів")
     return pools
@@ -668,7 +682,10 @@ def scan():
     toks = tokens_of(pools); refresh_prices(pools)
     token_addrs = list(toks)
     head = int(rpc("eth_blockNumber", []), 16)
-    last = max(load_json(F_STATE, {}).get("last_block") or head - 5, head - 400)
+    last = load_json(F_STATE, {}).get("last_block") or head - 5
+    if head - last > MAX_LAG:
+        log(f"відставання {head - last} блоків > {MAX_LAG} — пропущено {head - MAX_LAG - last} блоків, дочитую останні {MAX_LAG}")
+        last = head - MAX_LAG
     t_prices = t_track = time.time()
     log(f"Старт v2.2. Монет: {len(toks)}, пулів: {len(pools)}, бірж. гаманців: {len(CEX)}, "
         f"депозитів: {len(DEPOSITS)}, у слежці: {len(WATCH)}")
@@ -676,22 +693,30 @@ def scan():
         f"макро-подій у календарі: {len(MC.load_events(DIR))}")
     log(MC.LONG_SHORT_NOTE)
     tg(f"✅ ndscan запущено: {len(toks)} монет, стежу за сигналами")
-    span, ok_streak, t_lag = 10, 0, time.time()
+    span, ok_streak, t_lag, t_catch = 10, 0, time.time(), 0.0
+    rebuild = {"thread": None, "pools": None}
+    def _rebuild():
+        try: rebuild["pools"] = build_universe()
+        except Exception as e: log("перебудова списку монет не вдалась:", e)
     while not STOP:
         STATUS["loop_ts"] = time.time()
         try:
             head = int(rpc("eth_blockNumber", []), 16)
             if head - last > MAX_LAG:
-                log(f"відставання {head - last} блоків — пропускаю до свіжих"); last = head - 5
+                log(f"відставання {head - last} блоків > {MAX_LAG} — пропущено {head - last - 5} блоків, перескакую до свіжих")
+                last = head - 5
+            elif head - last > 50 and time.time() - t_catch > 60:
+                log(f"дочитую пропущені блоки: відставання {head - last}"); t_catch = time.time()
             while last < head and not STOP:
                 to = min(head, last + span)
                 try:
                     trs = fetch_transfers(last + 1, to, token_addrs)
                 except RuntimeError as e:
                     ok_streak = 0
-                    if span > 1:
-                        span = max(1, span // 2); log(f"RPC не віддав логи, діапазон -> {span} блоків ({str(e)[:120]})"); continue
-                    raise
+                    # діапазон зменшуємо лише якщо RPC скаржиться на розмір; інакше — повтор (rpc() вже перемикає RPC)
+                    if span > 1 and re.search(r"limit|range|too many|exceed|large|size", str(e), re.I):
+                        span = max(1, span // 2); log(f"RPC: завеликий запит, діапазон -> {span} блоків ({str(e)[:120]})"); continue
+                    log(f"усі RPC не відповіли, повтор через 5 с ({str(e)[:120]})"); time.sleep(5); continue
                 handle_pool_flows(trs, pools, toks)
                 handle_transfers(trs, toks)
                 last = to
@@ -708,9 +733,15 @@ def scan():
                 if TRADER:
                     try: TRADER.housekeep()
                     except Exception as e: log(f"BingX housekeep: {e}")
-            if time.time() - load_json(F_UNIVERSE, {"ts": 0})["ts"] > 24 * 3600:
-                pools = build_universe(); toks = tokens_of(pools); refresh_prices(pools)
-                token_addrs = list(toks)
+            # перебудова списку монет — у фоні, сканування блоків не зупиняється
+            if rebuild["pools"]:
+                pools, rebuild["pools"] = rebuild["pools"], None
+                toks = tokens_of(pools); refresh_prices(pools); token_addrs = list(toks)
+                log(f"список монет оновлено у фоні: монет {len(toks)}, пулів {len(pools)}")
+            elif (time.time() - load_json(F_UNIVERSE, {"ts": 0})["ts"] > 24 * 3600 and time.time() - rebuild.get("tried", 0) > 1800
+                  and not (rebuild["thread"] and rebuild["thread"].is_alive())):
+                rebuild["tried"] = time.time()
+                rebuild["thread"] = threading.Thread(target=_rebuild, daemon=True); rebuild["thread"].start()
         except KeyboardInterrupt:
             save_state(last); log("Зупинено"); return
         except Exception as e:

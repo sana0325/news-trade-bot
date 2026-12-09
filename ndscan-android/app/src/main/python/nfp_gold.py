@@ -287,6 +287,21 @@ class NfpGold:
             if c.get("symbol") == sym: self.contract = c; return
         raise RuntimeError(f"{sym} не знайдено серед контрактів BingX")
 
+    def readiness(self, cfg):
+        """Лише лог: вільна маржа і зв'язок (BingX API + потік угод XAUT) за 5 хв до релізу."""
+        free, warn = None, []
+        if self.api is None: warn.append("ключі BingX не задано")
+        else:
+            try: _, free, _ = self._account(cfg["symbol"])
+            except Exception as e: warn.append(f"BingX API недоступний ({str(e)[:80]})")
+        _, last_t = self.feed.last()
+        if not self.feed.connected or last_t is None or self.clock.now_ms() - last_t > 60_000:
+            warn.append("немає потоку угод (WebSocket)")
+        if free is not None and free < 50: warn.append(f"вільна маржа ${free:.2f} < $50")
+        m = f"${free:.2f}" if free is not None else "невідомо"
+        if warn: self.notify(f"⚠️ NFP НЕ готовий: вільна маржа {m}; " + "; ".join(warn))
+        else: self.log(f"NFP готовий, вільна маржа {m}, зв'язок OK")
+
     def _account(self, sym):
         """(баланс, вільна маржа, є позиція по символу?) або виняток."""
         bal = self._signed("GET", "/openApi/swap/v3/user/balance", {})
@@ -403,6 +418,9 @@ class NfpGold:
                     f"поріг {cfg['threshold_usd']}$, SL {cfg['emergency_sl_usd']}$, {'DRY-RUN' if dry else 'РЕАЛ'}")
 
         t_ref, t_dec = r - cfg["ref_before_s"] * 1000, r + cfg["decide_after_s"] * 1000
+        if self.clock.now_ms() < r - 300_000:   # T-5хв (15:25 Київ): контроль готовності, лише лог
+            if not self.clock.sleep_until(r - 300_000, stopped): return
+            self.readiness(cfg)
         if not self.clock.sleep_until(t_ref + 200, stopped): return     # +200 мс: угода з T<=t_ref встигає прийти по WS
         ref, ref_t = self.feed.price_at(t_ref)
         self.log(f"REF @T-{cfg['ref_before_s']}s = {ref} (угода {fmt_ms(ref_t)[11:23] if ref_t else '—'})")

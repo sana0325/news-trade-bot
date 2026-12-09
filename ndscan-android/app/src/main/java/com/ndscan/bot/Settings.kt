@@ -18,7 +18,7 @@ val ENV_FIELDS = listOf(
     "POLL_SEC" to "4",
 )
 
-const val DEFAULT_RPCS = "https://bsc-rpc.publicnode.com,https://bsc.drpc.org,https://bsc-dataseed.bnbchain.org,https://bsc-dataseed1.defibit.io,https://bsc-dataseed1.ninicoin.io,https://binance.llamarpc.com"
+const val DEFAULT_RPCS = "https://bsc-dataseed.bnbchain.org,https://bsc-dataseed1.defibit.io,https://bsc-rpc.publicnode.com,https://rpc.ankr.com/bsc,https://binance.llamarpc.com"
 
 const val NFP_DATES_DEFAULT = "2026-12-04, 2027-01-08, 2027-02-05, 2027-03-05"
 
