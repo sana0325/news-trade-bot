@@ -46,9 +46,23 @@ object PublicStore {
     }
 
     /** CSV: шапка — лише якщо файл новий/порожній. */
+    private val headerOk = HashMap<String, String>()
+
     fun csv(name: String, header: String, row: String) = guard(name) {
         synchronized(lock) {
-            val body = (if (size(name) <= 0L) header.trimEnd() + "\n" else "") + row.trimEnd() + "\n"
+            val h = header.trimEnd()
+            // Файл зі старим заголовком -> name_old.csv, новий файл з повним заголовком (раз на запуск для кожного заголовка)
+            if (headerOk[name] != h) {
+                val first = if (size(name) > 0L) input(name)?.bufferedReader()?.use { it.readLine() }?.trimEnd()?.removePrefix("\uFEFF") else null
+                if (first != null && first != h) {
+                    var old = name.removeSuffix(".csv") + "_old.csv"
+                    if (exists(old)) old = name.removeSuffix(".csv") + "_old_" + System.currentTimeMillis() / 1000 + ".csv"
+                    rename(name, old)
+                    log("$name: старий заголовок — файл перейменовано в $old, новий з повним заголовком")
+                }
+                headerOk[name] = h
+            }
+            val body = (if (size(name) <= 0L) h + "\n" else "") + row.trimEnd() + "\n"
             write(name, body)
         }
     }

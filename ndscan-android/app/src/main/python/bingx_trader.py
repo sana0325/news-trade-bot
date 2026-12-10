@@ -357,15 +357,20 @@ class Trader:
         self.log(f"✅ {tag}: відкрито {qty:g} (~{actual_usd:g}$) по ~{ref_px} (спред {spread_pct:.2f}%) | TP {tp} SL {sl}")
 
     CSV_HEAD = ["event", "time_utc", "symbol", "type", "dir", "sz", "usd", "open_px", "tp", "sl",
-                "close_px", "pnl_usdt", "how", "minutes", "signal_id"] + EXTRA_FIELDS + CONFIRM_FIELDS
+                "close_px", "pnl_usdt", "how", "minutes", "signal_id"] + EXTRA_FIELDS + CONFIRM_FIELDS + ["fees_usdt"]
 
     def _csv(self, **row):
-        if not getattr(self, "_migrated", False):   # старий trades.csv -> нова шапка, старі рядки зберігаються
-            self._migrated = True
+        if not getattr(self, "_head_checked", False):   # старий заголовок -> trades_old.csv, новий файл з повним заголовком
+            self._head_checked = True
             try:
-                from market_ctx import migrate_csv
-                migrate_csv(self.f_csv, self.CSV_HEAD, "utf-8-sig")
-            except Exception as e: self.log(f"trades.csv: міграція колонок не вдалась: {e}")
+                if os.path.exists(self.f_csv):
+                    with open(self.f_csv, encoding="utf-8-sig") as f: head = f.readline().strip()
+                    if head != ",".join(self.CSV_HEAD):
+                        old = os.path.join(os.path.dirname(self.f_csv), "trades_old.csv")
+                        if os.path.exists(old): old = old.replace(".csv", f"_{int(time.time())}.csv")
+                        os.replace(self.f_csv, old)
+                        self.log(f"trades.csv: старий заголовок — файл перейменовано в {os.path.basename(old)}, новий з повним заголовком")
+            except Exception as e: self.log(f"trades.csv: перевірка заголовка не вдалась: {e}")
         new = not os.path.exists(self.f_csv)
         with open(self.f_csv, "a", newline="", encoding="utf-8-sig") as f:
             w = csv.DictWriter(f, self.CSV_HEAD)
@@ -379,17 +384,28 @@ class Trader:
     def _now(): return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
     def _record(self, sym, tr, how):
-        pnl = close_px = ""
-        try:
-            rows = self.api.req("GET", "/openApi/swap/v2/user/income", {
-                "symbol": sym, "incomeType": "REALIZED_PNL", "startTime": int(tr["ts"] * 1000), "limit": 100}) or []
-            if rows:
-                pnl = round(sum(_f(x.get("income")) for x in rows), 4)
-        except BingXError as e: self.log(f"BingX історія {sym}: {e}")
+        """Фактичний realized PnL і комісії з BingX (income по символу від часу входу). BingX записує income
+        з невеликою затримкою (особливо після TIMEOUT-закриття) — до 6 спроб по 3 с."""
+        pnl = close_px = fees = ""
+        for attempt in range(6):
+            try:
+                rows = self.api.req("GET", "/openApi/swap/v2/user/income", {
+                    "symbol": sym, "startTime": int(tr["ts"] * 1000), "limit": 1000}) or []
+                real = [_f(x.get("income")) for x in rows if x.get("incomeType") == "REALIZED_PNL"]
+                if real:
+                    pnl = round(sum(real), 4)
+                    fees = round(sum(_f(x.get("income")) for x in rows if x.get("incomeType") == "TRADING_FEE"), 4)
+                    sz, op = _f(tr.get("sz")), _f(tr.get("px"))
+                    if sz and op:   # ціна виходу з realized PnL: LONG op + pnl/sz, SHORT op - pnl/sz
+                        close_px = round(op + (pnl / sz if tr["dir"] == "LONG" else -pnl / sz), 10)
+                    break
+            except BingXError as e: self.log(f"BingX історія {sym}: {e}")
+            if attempt < 5: time.sleep(3)
+        if pnl == "": self.log(f"BingX {tr['symbol']}: realized PnL не знайдено в історії за 18 с")
         self._csv(event="CLOSE", time_utc=self._now(), symbol=tr["symbol"], type=tr["type"], dir=tr["dir"], sz=tr["sz"],
                   usd=tr.get("usd", self.usd), open_px=tr["px"], tp=tr["tp"], sl=tr["sl"], close_px=close_px,
-                  pnl_usdt=pnl, how=how, minutes=round((time.time() - tr["ts"]) / 60), signal_id=tr["sid"], **tr.get("extra", {}), **tr.get("conf", {}))
-        self.log(f"💰 BingX {tr['symbol']} закрито ({how}): PnL {pnl} USDT")
+                  pnl_usdt=pnl, fees_usdt=fees, how=how, minutes=round((time.time() - tr["ts"]) / 60), signal_id=tr["sid"], **tr.get("extra", {}), **tr.get("conf", {}))
+        self.log(f"💰 BingX {tr['symbol']} закрито ({how}): PnL {pnl} USDT, комісія {fees} USDT, вихід ~{close_px}")
 
     def _match(self, p, sym, tr):
         if p.get("symbol") != sym or _f(p.get("positionAmt")) == 0: return False
