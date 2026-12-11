@@ -368,25 +368,6 @@ fun SettingsScreen() {
         Text("Які сигнали торгувати:")
         SIGNAL_TYPES.forEach { ToggleRow("bx_type_$it", it, true) }
 
-        Section("Інституційні гаманці (INST_IN / INST_OUT)")
-        ToggleRow("inst_trade", "INST торгувати (вимкнено — тільки записувати)", false)
-        Field("inst_wallets", "Адреси: рядок = «0x… Власник»", INST_WALLETS_DEFAULT, lines = 5)
-        Text("Ті самі правила й фільтри, що CEX_IN / CEX_OUT. Торгівля — лише якщо увімкнена автоторгівля BingX.",
-            color = Color.Gray, fontSize = 12.sp)
-
-        Section("Макро-календар (лише запис news_near ±60 хв)")
-        Field("macro_events", "Рядок = «РРРР-ММ-ДД ГГ:ХХ НАЗВА», час Київ", MACRO_EVENTS_DEFAULT, lines = 5)
-
-        Section("Моментум-сканер (окремо від ndscan)")
-        ToggleRow("mom_enabled", "Сканер увімкнено", true)
-        ToggleRow("mom_trade", "Відкривати угоди на BingX (якщо автоторгівля увімкнена)", true)
-        Field("mom_usd", "Розмір угоди, $ (з плечем)", "15", number = true)
-        Field("mom_lever", "Плече", "3", number = true)
-        Field("mom_max_pos", "Макс. позицій", "2", number = true)
-        Field("mom_tp", "Тейк, %", "8", number = true)
-        Field("mom_sl", "Стоп, %", "4", number = true)
-        Field("mom_eval_h", "Вийти через, год", "12", number = true)
-
         Section("NFP Gold (XAUT на виході Non-Farm Payrolls)")
         ToggleRow("nfp_on", "Стратегія увімкнена", true)
         ToggleRow("nfp_dry_run", "Dry-run (без реальних ордерів)", true)
@@ -411,7 +392,6 @@ fun SettingsScreen() {
 
         Section("Сканер (змінні оточення ndscan)")
         ENV_FIELDS.forEach { (k, def) -> Field("env_$k", k, def, number = true) }
-        Field("rpc_key", "NodeReal ключ (rpc_key) — головний RPC; запасний publicnode", secret = true)
 
         Button(onClick = {
             p.edit().apply {

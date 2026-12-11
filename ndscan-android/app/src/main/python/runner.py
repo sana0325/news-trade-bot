@@ -13,7 +13,6 @@ _stop = False
 _state = "stopped"     # stopped / running / restarting
 _started = 0.0
 _hb_thread = None
-_mom_thread = None
 _nfp_thread = None
 _alive_ts = 0.0        # для watchdog: потік живий, навіть якщо чекає перезапуску
 
@@ -44,19 +43,16 @@ def _sleep(sec):
 
 def run(data_dir, env_json, sink):
     """Блокує потік до stop(). sink.onLog(str) — рядки логу в UI."""
-    global _stop, _state, _started, _hb_thread, _alive_ts, _mom_thread, _nfp_thread
+    global _stop, _state, _started, _hb_thread, _alive_ts, _nfp_thread
     _stop = False
     _started = time.time()
     _setup(data_dir, env_json)
     try:
-        import pubsink; pubsink.SINK = sink   # CSV-журнали -> Download/ndscan
+        import pubsink; pubsink.SINK = sink   # trades.csv / nfp_journal.csv -> Download/ndscan
     except Exception: pass
     if _hb_thread is None or not _hb_thread.is_alive():
         _hb_thread = threading.Thread(target=_heartbeat_loop, daemon=True)
         _hb_thread.start()
-    if _mom_thread is None or not _mom_thread.is_alive():
-        _mom_thread = threading.Thread(target=_momentum, args=(data_dir, sink), daemon=True)
-        _mom_thread.start()
     if _nfp_thread is None or not _nfp_thread.is_alive():
         _nfp_thread = threading.Thread(target=_nfp, args=(data_dir, sink), daemon=True)
         _nfp_thread.start()
@@ -82,17 +78,6 @@ def run(data_dir, env_json, sink):
             _state = "restarting"
             _sleep(RESTART_DELAY)
     _state = "stopped"
-
-
-def _momentum(data_dir, sink):
-    """Моментум-сканер в окремому потоці; лог і Telegram — через поточний модуль ndscan."""
-    try:
-        import momentum
-        time.sleep(20)   # дати ndscan стартувати першим
-        momentum.run_loop(data_dir, lambda line: _log(_mod, sink, line), lambda t: _tg(_mod, t),
-                          os.path.join(data_dir, "bingx_keys.json"), lambda: _stop)
-    except BaseException:
-        _log(_mod, sink, "[моментум] " + traceback.format_exc().strip().splitlines()[-1])
 
 
 def _nfp(data_dir, sink):
@@ -182,9 +167,4 @@ def report(data_dir, env_json):
             m.report()
         except Exception:
             traceback.print_exc(file=buf)
-    try:
-        import momentum
-        buf.write(momentum.report(data_dir))
-    except Exception:
-        traceback.print_exc(file=buf)
     return buf.getvalue()

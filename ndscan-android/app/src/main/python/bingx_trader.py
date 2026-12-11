@@ -28,7 +28,6 @@ import requests
 CONFIRM_TYPES = {"CEX_IN", "CEX_OUT", "FRESH_BUY", "WATCH_OUT"}   # вхід з підтвердженням ціною
 CONFIRM_CHECKS_MIN = (60, 120, 180)
 CONFIRM_FIELDS = ["signal_time", "signal_px", "confirm_after_min", "entry_px"]
-EXTRA_FIELDS = ["source", "oi_bingx", "long_short", "funding_rate", "btc_vs_ema20_4h", "news_near", "news_event"]
 
 
 class BingXError(RuntimeError): pass
@@ -357,7 +356,7 @@ class Trader:
         self.log(f"✅ {tag}: відкрито {qty:g} (~{actual_usd:g}$) по ~{ref_px} (спред {spread_pct:.2f}%) | TP {tp} SL {sl}")
 
     CSV_HEAD = ["event", "time_utc", "symbol", "type", "dir", "sz", "usd", "open_px", "tp", "sl",
-                "close_px", "pnl_usdt", "how", "minutes", "signal_id"] + EXTRA_FIELDS + CONFIRM_FIELDS + ["fees_usdt"]
+                "close_px", "pnl_usdt", "how", "minutes", "signal_id"] + CONFIRM_FIELDS + ["fees_usdt"]
 
     def _csv(self, **row):
         if not getattr(self, "_head_checked", False):   # старий заголовок -> trades_old.csv, новий файл з повним заголовком

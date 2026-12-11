@@ -22,20 +22,13 @@ SHORT — дзеркально. Тільки сигнали, без торгів
 Telegram: файл tg.json поруч зі скриптом {"token": "...", "chat": "..."} (або змінні TG_TOKEN / TG_CHAT)
 Гаманці бірж: cex_wallets.json (перевір і доповнюй). Депозитні адреси бот вчить сам.
 """
-import csv, json, math, os, sys, time, re, threading
-from concurrent.futures import ThreadPoolExecutor
-import market_ctx as MC
-import pubsink
+import csv, json, math, os, sys, time, re
 from datetime import datetime, timezone
 import requests
 
 # ------------------------- НАЛАШТУВАННЯ -------------------------
 E = os.environ.get
-# Головний RPC — NodeReal (ключ rpc_key з налаштувань застосунку, не в коді); запасний — publicnode.
-RPC_KEY = (E("RPC_KEY") or "").strip()
-RPC_MAIN = f"https://bsc-mainnet.nodereal.io/v1/{RPC_KEY}" if RPC_KEY else None
-RPC_BACKUP = "https://bsc-rpc.publicnode.com"
-RPCS = [u for u in (RPC_MAIN, RPC_BACKUP) if u]
+RPCS = ["https://bsc-rpc.publicnode.com"]   # єдиний RPC (llamarpc більше не існує)
 MIN_USD           = float(E("MIN_USD", 30000))          # мін. сума події, $
 MIN_PCT_MCAP      = float(E("MIN_PCT_MCAP", 0.5))       # або мін. % від капіталізації (але не менше $5K)
 MIN_MCAP          = float(E("MIN_MCAP", 15000000))      # мін. капіталізація токену, $ (якщо відома на DexScreener)
@@ -47,8 +40,7 @@ TARGET_PCT        = float(E("TARGET_PCT", 5))
 STOP_PCT          = float(E("STOP_PCT", 3))
 EVAL_H            = float(E("EVAL_H", 24))
 POLL_SEC          = float(E("POLL_SEC", 4))
-MAX_LAG           = int(E("MAX_LAG", 5000))             # відставання до N блоків дочитуємо; більше — перестрибуємо
-SPAN_MAIN, SPAN_BACKUP = 100, 10                         # eth_getLogs: блоків за запит на NodeReal / publicnode
+MAX_LAG           = int(E("MAX_LAG", 600))              # якщо відстали більше — перестрибуємо
 ADDR_CHUNK        = int(E("ADDR_CHUNK", 10))            # publicnode дозволяє макс 10 адрес у запиті
 COOLDOWN_MIN      = float(E("COOLDOWN_MIN", 30))        # не дублювати однаковий сигнал по монеті частіше
 TRACE_BLOCKS      = int(E("TRACE_BLOCKS", 40000))       # свіп з нової депозитки: скільки блоків назад шукати депозит
@@ -75,8 +67,7 @@ T_TRANSFER = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef
 ZERO = "0x" + "0" * 40
 SKIP_BASES = {"BTC","ETH","BNB","USDC","USDT","FDUSD","DAI","WBTC","WETH","XRP","SOL","DOGE",
               "ADA","TRX","LTC","BCH","DOT","LINK","AVAX","TON","SHIB","FIL","ETC","ATOM","NEAR"}
-DIRECTION = {"FRESH_BUY": "LONG", "CEX_OUT": "LONG", "CEX_IN": "SHORT", "WATCH_OUT": "SHORT", "MINT": "INFO",
-             "INST_IN": "SHORT", "INST_OUT": "LONG"}
+DIRECTION = {"FRESH_BUY": "LONG", "CEX_OUT": "LONG", "CEX_IN": "SHORT", "WATCH_OUT": "SHORT", "MINT": "INFO"}
 FAPI, DS = "https://fapi.binance.com", "https://api.dexscreener.com"
 S = requests.Session(); S.headers["User-Agent"] = "ndscan/2.2"
 
@@ -134,47 +125,19 @@ def get(url, **params):
             time.sleep(2)
 
 # ------------------------- RPC -------------------------
-_rpc_lock = threading.Lock()
-RPC_STATS = {"nodereal": 0, "publicnode": 0, "nodereal_fail": 0, "publicnode_fail": 0, "since": time.time()}
-_rpc_last_note = 0.0
-def _host(u): return u.split("//")[-1].split("/")[0]
-
-def _rpc_call(url, method, params):
-    j = S.post(url, json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params}, timeout=10).json()
-    if "error" in j: raise RuntimeError(j["error"])
-    if "result" not in j or (j["result"] is None and method in ("eth_blockNumber", "eth_getLogs", "eth_call")):
-        raise RuntimeError("порожня відповідь")
-    return j["result"]
-
-def _count(k):
-    with _rpc_lock: RPC_STATS[k] += 1
-
+_rpc_i = 0
 def rpc(method, params):
-    """NodeReal -> (помилка) 1 повтор через 2 с -> publicnode. Кожен новий запит знову починається з NodeReal."""
-    global _rpc_last_note
+    global _rpc_i
     last = None
-    if RPC_MAIN:
-        for attempt in range(2):
-            _count("nodereal")
-            try: return _rpc_call(RPC_MAIN, method, params)
-            except Exception as e:
-                last = e; _count("nodereal_fail")
-                if attempt == 0: time.sleep(2)
-        if time.time() - _rpc_last_note > 60:   # не частіше разу на хвилину
-            _rpc_last_note = time.time()
-            log(f"NodeReal не відповів ({method}: {str(last)[:90].replace(RPC_KEY, '***')}) — запит через publicnode")
-    _count("publicnode")
-    try: return _rpc_call(RPC_BACKUP, method, params)
-    except Exception as e:
-        _count("publicnode_fail")
-        msg = f"{last} / {e}" if last else str(e)
-        raise RuntimeError(f"RPC fail {method}: {msg}".replace(RPC_KEY or "\0", "***"))
-
-def rpc_stats_line():
-    with _rpc_lock:
-        s = dict(RPC_STATS); RPC_STATS.update(nodereal=0, publicnode=0, nodereal_fail=0, publicnode_fail=0, since=time.time())
-    return (f"RPC за {round((time.time() - s['since']) / 60)} хв: NodeReal {s['nodereal']} запитів (помилок {s['nodereal_fail']}), "
-            f"publicnode {s['publicnode']} (помилок {s['publicnode_fail']})")
+    for _ in range(len(RPCS) * 2):
+        url = RPCS[_rpc_i % len(RPCS)]
+        try:
+            j = S.post(url, json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params}, timeout=10).json()
+            if "error" in j: raise RuntimeError(j["error"])
+            return j["result"]
+        except Exception as e:
+            last = e; _rpc_i += 1
+    raise RuntimeError(f"RPC fail {method}: {last}")
 
 def eth_call(to, data): return rpc("eth_call", [{"to": to, "data": data}, "latest"])
 def word(data, i): return int(data[2 + 64 * i: 2 + 64 * (i + 1)], 16)
@@ -236,15 +199,12 @@ def build_universe():
         if n % 50 == 0: log(f"  {n}/{len(futs)} перевірено, пулів: {len(pools)}")
     decs = {}
     for pa, d in list(pools.items()):
-        for attempt in range(3):   # не вдалось — повтор з іншим RPC (rpc() вже перемкнувся), лише потім пропуск
-            try:
-                d["is0"] = ("0x" + eth_call(pa, "0x0dfe1681")[-40:]).lower() == d["token"]
-                if d["token"] not in decs: decs[d["token"]] = int(eth_call(d["token"], "0x313ce567"), 16)
-                d["dec"] = decs[d["token"]]
-                break
-            except Exception as e:
-                if attempt < 2: log(f"пул {pa}: повтор з іншим RPC ({str(e)[:80]})"); time.sleep(2)
-                else: log("пул пропущено", pa, e); pools.pop(pa)
+        try:
+            d["is0"] = ("0x" + eth_call(pa, "0x0dfe1681")[-40:]).lower() == d["token"]
+            if d["token"] not in decs: decs[d["token"]] = int(eth_call(d["token"], "0x313ce567"), 16)
+            d["dec"] = decs[d["token"]]
+        except Exception as e:
+            log("пул пропущено", pa, e); pools.pop(pa)
     save_json(F_UNIVERSE, {"ts": time.time(), "pools": pools})
     log(f"Готово: {len(decs)} монет, {len(pools)} пулів")
     return pools
@@ -345,15 +305,7 @@ def tg(text):
 # ------------------------- СТАН -------------------------
 SIG_FIELDS = ["id", "time_utc", "type", "dir", "symbol", "fut", "level", "wallet", "counterparty", "usd",
               "pct_mcap", "n_wallets", "note", "fut_px", "px_1h", "oi_1h", "vol_x", "book_imb", "tx",
-              "outcome", "result_pct", "minutes"] + MC.EXTRA_FIELDS
-SKIP_FIELDS = SIG_FIELDS[:19] + MC.EXTRA_FIELDS + ["skip_reason"]
-PUB_SIG_FIELDS = SIG_FIELDS + ["skip_reason"]   # Download/ndscan/signals.csv: і прийняті, і пропущені
-F_SKIPPED = P("signals_skipped.csv")
-INST = MC.load_inst(DIR)               # інституційні гаманці: адреса -> власник
-_POOL = ThreadPoolExecutor(3)          # дані ринку для журналу — паралельно, щоб не гальмувати сканер/угоди
-_skip_lock = threading.Lock()
-try: MC.migrate_csv(F_SIGNALS, SIG_FIELDS)
-except Exception as _e: print("signals.csv: міграція колонок не вдалась:", _e)
+              "outcome", "result_pct", "minutes"]
 CEX = {k.lower(): v for k, v in load_json(F_CEX, {}).items() if k.startswith("0x")}
 DEPOSITS = load_json(F_DEPOSITS, {})   # deposit_addr -> exchange
 WATCH = load_json(F_WATCH, {})         # wallet -> {reason, symbol, token, ts}
@@ -377,36 +329,12 @@ def write_signal(row):
         w = csv.DictWriter(f, SIG_FIELDS)
         if new: w.writeheader()
         w.writerow({k: row.get(k, "") for k in SIG_FIELDS})
-    pubsink.csv_row("signals.csv", PUB_SIG_FIELDS, row)
 
 def watch(wallet, reason, t):
     if wallet in CEX or wallet in DEPOSITS: return
     WATCH[wallet] = {"reason": reason, "symbol": t["symbol"], "token": t["token"], "ts": time.time()}
 
-ICON = {"FRESH_BUY": "👀", "CEX_OUT": "🏦", "CEX_IN": "📤", "WATCH_OUT": "🚨", "MINT": "🪙", "INST_IN": "🏛📤", "INST_OUT": "🏛🏦"}
-
-def _extras(fut, ts):
-    d = MC.market(fut); d.update(MC.news(DIR, ts)); return d
-
-def _skip_write(reason, typ, t, wallet, usd, pct, txh, counterparty, note, source, ctx, fx, ts):
-    try: ex = fx.result(timeout=10) if fx else _extras(t["fut"], ts)
-    except Exception: ex = {}
-    row = dict(id=f"{int(ts)}_{typ}_{t['symbol']}", time_utc=datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
-               type=typ, dir=DIRECTION.get(typ, ""), symbol=t["symbol"], fut=t["fut"], wallet=wallet,
-               counterparty=counterparty, usd=round(usd), pct_mcap=pct, note=note, tx=txh, source=source,
-               skip_reason=reason, **(ctx or {}), **ex)
-    with _skip_lock:
-        new = not os.path.exists(F_SKIPPED)
-        with open(F_SKIPPED, "a", newline="", encoding="utf-8") as f:
-            w = csv.DictWriter(f, SKIP_FIELDS)
-            if new: w.writeheader()
-            w.writerow({k: row.get(k, "") for k in SKIP_FIELDS})
-    pubsink.csv_row("signals.csv", PUB_SIG_FIELDS, row)
-
-def skipped(reason, typ, t, wallet, usd, pct, txh, counterparty="", note="", source="", ctx=None, fx=None):
-    """Пропущений сигнал -> signals_skipped.csv (у фоні, на сканер і торгівлю не впливає)."""
-    try: _POOL.submit(_skip_write, reason, typ, t, wallet, usd, pct, txh, counterparty, note, source, ctx, fx, time.time())
-    except Exception: pass
+ICON = {"FRESH_BUY": "👀", "CEX_OUT": "🏦", "CEX_IN": "📤", "WATCH_OUT": "🚨", "MINT": "🪙"}
 OKX_SYMS = None
 def load_okx_syms():
     """Монети з USDT-ф'ючерсами на BingX (публічний API, ключ не потрібен)."""
@@ -448,12 +376,11 @@ def signal_text(typ, t, dirn, level, usd, pct, note, wallets, tot, ctx, txh, wal
             f"1г {ctx['px_1h']}% | OI 1г {ctx['oi_1h']}% | обсяг x{ctx['vol_x']} | стакан bid/ask {ctx['book_imb']}\n"
             f"https://bscscan.com/tx/{txh}")
 
-def signal(typ, t, wallet, usd, pct, txh, counterparty="", note="", source=""):
+def signal(typ, t, wallet, usd, pct, txh, counterparty="", note=""):
     dirn = DIRECTION[typ]
     _, mcap = PRICES.get(t["token"], (0, 0))
     if dirn in ("LONG", "SHORT") and MIN_MCAP > 0 and mcap > 0 and mcap < MIN_MCAP:
         log(f"(мікро-капа) {typ} ${t['symbol']} mcap=${mcap / 1e6:.1f}M < ${MIN_MCAP / 1e6:g}M — пропускаю")
-        skipped("мікро-капа", typ, t, wallet, usd, pct, txh, counterparty, note, source)
         return
 
     ts = time.time(); key = f"{typ}|{t['token']}"
@@ -465,21 +392,18 @@ def signal(typ, t, wallet, usd, pct, txh, counterparty="", note="", source=""):
     level = "CLUSTER" if len(wallets) >= 2 else "SINGLE"
 
     if ts - LAST_ALERT.get(key, 0) < COOLDOWN_MIN * 60 and not (level == "CLUSTER" and new_wallet):
-        log(f"(кулдаун) {typ} ${t['symbol']} ${usd:,.0f}")
-        skipped("кулдаун", typ, t, wallet, usd, pct, txh, counterparty, note, source); return
+        log(f"(кулдаун) {typ} ${t['symbol']} ${usd:,.0f}"); return
 
-    fx = _POOL.submit(_extras, t["fut"], ts)   # паралельно з fut_context
     ctx = fut_context(t["fut"])
 
     # Анти-памп захист для SHORT: не шортимо проти сильного висхідного розгону ціни або OI
     if dirn == "SHORT":
         if (ctx["px_1h"] is not None and ctx["px_1h"] > 1.0) or (ctx["oi_1h"] is not None and ctx["oi_1h"] > 2.0):
             log(f"(анти-памп) {typ} ${t['symbol']} px_1h={ctx['px_1h']}% oi_1h={ctx['oi_1h']}% — пропускаю")
-            skipped("анти-памп", typ, t, wallet, usd, pct, txh, counterparty, note, source, ctx, fx)
             return
 
     LAST_ALERT[key] = ts
-    ev_key = f"{t['symbol']}|{dirn}" + ("|inst" if typ.startswith("INST") else "")   # INST не робить ПОВТОР для старих стратегій
+    ev_key = f"{t['symbol']}|{dirn}"
     is_repeat = (dirn in ("LONG", "SHORT")) and (ts - EVENTS.get(ev_key, 0) < WINDOW_H * 3600)
     if dirn in ("LONG", "SHORT") and not is_repeat:
         EVENTS[ev_key] = ts
@@ -490,16 +414,13 @@ def signal(typ, t, wallet, usd, pct, txh, counterparty="", note="", source=""):
                type=typ, dir=dirn, symbol=t["symbol"], fut=t["fut"], level=level, wallet=wallet,
                counterparty=counterparty, usd=round(usd), pct_mcap=pct, n_wallets=len(wallets),
                note=csv_note, tx=txh, **ctx)
-    try: ex = fx.result(timeout=1.5)
-    except Exception: ex = {}
-    row.update(ex, source=source)
     write_signal(row)
 
     # У трекер і в автоторгівлю відправляємо лише первинну подію (без повторів у межах WINDOW_H)
     if dirn != "INFO" and ctx["fut_px"] and not is_repeat:
         OPEN.append({"id": sid, "fut": t["fut"], "ts": ts, "px": ctx["fut_px"], "dir": dirn, "row": row})
         if TRADER:
-            try: TRADER.on_signal(typ, t["symbol"], dirn, sid, extra={k: row.get(k, "") for k in MC.EXTRA_FIELDS})
+            try: TRADER.on_signal(typ, t["symbol"], dirn, sid)
             except Exception as e: log(f"BingX помилка угоди {t['symbol']}: {e}")
 
     msg = signal_text(typ, t, dirn, level, usd, pct, note, wallets, tot, ctx, txh, wallet, ts, is_repeat)
@@ -568,11 +489,10 @@ def sweep_signal(lg, t, dep, ex, raw, usd, pct):
     """Свіп з нової депозитки -> сигнал на справжнього відправника, якщо депозит свіжий."""
     snd = trace_deposit(t["token"], dep, lg, raw)
     if snd:
-        hubs = [s for s in snd if s not in INST and is_hub(s)]
+        hubs = [s for s in snd if is_hub(s)]
         for s in hubs: snd.pop(s)
         if hubs and not snd:
-            log(f"(хаб) свіп ${t['symbol']} ${usd:,.0f} на {ex} від бота {hubs[0]} — пропускаю")
-            skipped("хаб", "CEX_IN", t, hubs[0], usd, pct, lg["transactionHash"], ex, "свіп"); return
+            log(f"(хаб) свіп ${t['symbol']} ${usd:,.0f} на {ex} від бота {hubs[0]} — пропускаю"); return
     if not snd:
         log(f"(старий свіп) ${t['symbol']} на {ex} — відправника не знайдено за {TRACE_BLOCKS} блоків, пропускаю")
         return
@@ -589,12 +509,11 @@ def sweep_signal(lg, t, dep, ex, raw, usd, pct):
             + (f", відправників {len(snd)}" if len(snd) > 1 else "") + ("; " + "; ".join(flags) if flags else ""))
     typ = "WATCH_OUT" if (main in WATCH and WATCH[main].get("token") == t["token"]) else "CEX_IN"
     if typ == "WATCH_OUT": note += f"; у слежці через {WATCH[main]['reason']}"
-    elif main in INST: typ, note = "INST_IN", f"{INST[main]}: {note}"
     key, now = f"{typ}|{t['token']}", time.time()
     for s, d in snd.items():
         if s != main: RECENT.setdefault(key, []).append([now, s, usd_of(t["token"], d["raw"], t["dec"])[0]])
     musd, mpct = usd_of(t["token"], snd[main]["raw"], t["dec"])
-    signal(typ, t, main, musd, mpct, snd[main]["tx"], counterparty=ex, note=note, source="inst" if typ == "INST_IN" else "")
+    signal(typ, t, main, musd, mpct, snd[main]["tx"], counterparty=ex, note=note)
 
 _not_dep = set()
 def handle_transfers(logs, toks):
@@ -618,11 +537,6 @@ def handle_transfers(logs, toks):
         elif frm == ZERO:
             watch(to, "MINT", t)
             signal("MINT", t, to, usd, pct, txh, note="мінт")
-        elif frm in INST and exch_of(to) and not exch_of(frm):
-            ex = exch_of(to)
-            signal("INST_IN", t, frm, usd, pct, txh, counterparty=ex, note=f"{INST[frm]}: завід на {ex}", source="inst")
-        elif frm in CEX and to in INST:
-            signal("INST_OUT", t, to, usd, pct, txh, counterparty=CEX[frm], note=f"{INST[to]}: вивід з {CEX[frm]}", source="inst")
         elif frm in WATCH and WATCH[frm].get("token") == tok and not exch_of(frm) and exch_of(to):
             where = exch_of(to)
             signal("WATCH_OUT", t, frm, usd, pct, txh, counterparty=where,
@@ -630,8 +544,7 @@ def handle_transfers(logs, toks):
         elif exch_of(to) and not exch_of(frm):
             ex = exch_of(to)
             if frm not in WATCH and is_hub(frm):
-                log(f"(хаб) завід ${t['symbol']} ${usd:,.0f} на {ex} від бота {frm} — пропускаю")
-                skipped("хаб", "CEX_IN", t, frm, usd, pct, txh, ex, f"завід на {ex}"); continue
+                log(f"(хаб) завід ${t['symbol']} ${usd:,.0f} на {ex} від бота {frm} — пропускаю"); continue
             signal("CEX_IN", t, frm, usd, pct, txh, counterparty=ex, note=f"завід на {ex}")
         elif frm in CEX and not exch_of(to):
             fresh, n = is_fresh_eoa(to)
@@ -671,35 +584,12 @@ def track_outcomes():
     OPEN[:] = [s for s in OPEN if s["id"] not in done]
 
 # ------------------------- ГОЛОВНИЙ ЦИКЛ -------------------------
-def _logs(frm, to, addrs, topics):
-    """eth_getLogs: NodeReal великим діапазоном (1 повтор через 2 с); не відповів -> publicnode шматками по 10 блоків."""
-    global _rpc_last_note
-    q = lambda a, b: [{"fromBlock": hex(a), "toBlock": hex(b), "address": addrs, "topics": topics}]
-    last = None
-    if RPC_MAIN:
-        for attempt in range(2):
-            _count("nodereal")
-            try: return _rpc_call(RPC_MAIN, "eth_getLogs", q(frm, to))
-            except Exception as e:
-                last = e; _count("nodereal_fail")
-                if attempt == 0: time.sleep(2)
-        if time.time() - _rpc_last_note > 60:
-            _rpc_last_note = time.time()
-            log(f"NodeReal не відповів (eth_getLogs: {str(last)[:90].replace(RPC_KEY, '***')}) — publicnode по {SPAN_BACKUP} блоків")
-    out = []
-    for a in range(frm, to + 1, SPAN_BACKUP):
-        _count("publicnode")
-        try: out += _rpc_call(RPC_BACKUP, "eth_getLogs", q(a, min(to, a + SPAN_BACKUP - 1)))
-        except Exception as e:
-            _count("publicnode_fail")
-            raise RuntimeError(f"RPC fail eth_getLogs: {last} / {e}".replace(RPC_KEY or "\0", "***"))
-    return out
-
 def get_logs(frm, to, addresses, topics, chunk=None):
     chunk = chunk or ADDR_CHUNK
     out = []
     for i in range(0, len(addresses), chunk):
-        out += _logs(frm, to, addresses[i:i + chunk], topics)
+        out += rpc("eth_getLogs", [{"fromBlock": hex(frm), "toBlock": hex(to),
+                                    "address": addresses[i:i + chunk], "topics": topics}])
     return out
 
 def fetch_transfers(frm, to, token_addrs):
@@ -725,62 +615,32 @@ def scan():
     toks = tokens_of(pools); refresh_prices(pools)
     token_addrs = list(toks)
     head = int(rpc("eth_blockNumber", []), 16)
-    last = load_json(F_STATE, {}).get("last_block") or head - 5
-    if head - last > MAX_LAG:
-        log(f"відставання {head - last} блоків > {MAX_LAG} — пропущено {head - last - 5} блоків, перескакую до свіжих")
-        last = head - 5
-    elif head - last > 50:
-        log(f"після перезапуску дочитую пропущені {head - last} блоків")
+    last = max(load_json(F_STATE, {}).get("last_block") or head - 5, head - 400)
     t_prices = t_track = time.time()
     log(f"Старт v2.2. Монет: {len(toks)}, пулів: {len(pools)}, бірж. гаманців: {len(CEX)}, "
         f"депозитів: {len(DEPOSITS)}, у слежці: {len(WATCH)}")
-    log(f"INST: інституційних гаманців {len(INST)}, торгувати: {'так' if TRADER and {'INST_IN', 'INST_OUT'} & TRADER.types else 'ні (тільки запис)'}; "
-        f"макро-подій у календарі: {len(MC.load_events(DIR))}")
-    log(MC.LONG_SHORT_NOTE)
     tg(f"✅ ndscan запущено: {len(toks)} монет, стежу за сигналами")
-    span_max = SPAN_MAIN if RPC_MAIN else SPAN_BACKUP
-    span, ok_streak, t_lag, t_catch, t_rpcstat = span_max, 0, time.time(), 0.0, time.time()
-    lagstat = {"t": time.time(), "sum": 0, "n": 0, "blocks": 0}
-    log(f"RPC: головний {'NodeReal' if RPC_MAIN else '— (ключ rpc_key не задано!)'}, запасний publicnode")
-    rebuild = {"thread": None, "pools": None}
-    def _rebuild():
-        try: rebuild["pools"] = build_universe()
-        except Exception as e: log("перебудова списку монет не вдалась:", e)
+    span, ok_streak, t_lag = 10, 0, time.time()
     while not STOP:
         STATUS["loop_ts"] = time.time()
         try:
             head = int(rpc("eth_blockNumber", []), 16)
-            lagstat["sum"] += max(0, head - last); lagstat["n"] += 1   # відставання на початку циклу
             if head - last > MAX_LAG:
-                log(f"відставання {head - last} блоків > {MAX_LAG} — пропущено {head - last - 5} блоків, перескакую до свіжих")
-                last = head - 5
-            elif head - last > 50 and time.time() - t_catch > 60:
-                log(f"дочитую пропущені блоки: відставання {head - last}"); t_catch = time.time()
-            t_save = time.time()
+                log(f"відставання {head - last} блоків — пропускаю до свіжих"); last = head - 5
             while last < head and not STOP:
-                STATUS["loop_ts"] = time.time()   # heartbeat і під час дочитування — watchdog не перезапускає
                 to = min(head, last + span)
                 try:
                     trs = fetch_transfers(last + 1, to, token_addrs)
                 except RuntimeError as e:
                     ok_streak = 0
-                    # діапазон зменшуємо лише якщо RPC скаржиться на розмір; інакше — повтор (rpc() вже перемикає RPC)
-                    if span > 1 and re.search(r"limit|range|too many|exceed|large|size", str(e), re.I):
-                        span = max(1, span // 2); log(f"RPC: завеликий запит, діапазон -> {span} блоків ({str(e)[:120]})"); continue
-                    log(f"усі RPC не відповіли, повтор через 5 с ({str(e)[:120]})"); time.sleep(5); continue
+                    if span > 1:
+                        span = max(1, span // 2); log(f"RPC не віддав логи, діапазон -> {span} блоків ({str(e)[:120]})"); continue
+                    raise
                 handle_pool_flows(trs, pools, toks)
                 handle_transfers(trs, toks)
-                lagstat["blocks"] += to - last
                 last = to
-                STATUS.update(block=last, lag=head - last, block_ts=time.time())
-                if time.time() - t_save > 30: save_state(last); t_save = time.time()   # прогрес не губиться при перезапуску
                 ok_streak += 1
-                if ok_streak >= 30 and span < span_max: span = min(span_max, span + 10); ok_streak = 0
-            if time.time() - t_rpcstat > 3600: log(rpc_stats_line()); t_rpcstat = time.time()
-            if time.time() - lagstat["t"] > 900:
-                log(f"сканер за 15 хв: середнє відставання {lagstat['sum'] / max(1, lagstat['n']):.1f} блоків, "
-                    f"прочитано {lagstat['blocks']} блоків, діапазон {span}")
-                lagstat.update(t=time.time(), sum=0, n=0, blocks=0)
+                if ok_streak >= 30 and span < 20: span += 1; ok_streak = 0
             if time.time() - t_lag > 600:
                 log(f"працюю: блок {last}, відставання {head - last}, діапазон {span}, у слежці {len(WATCH)}, депозитів {len(DEPOSITS)}")
                 t_lag = time.time()
@@ -792,15 +652,9 @@ def scan():
                 if TRADER:
                     try: TRADER.housekeep()
                     except Exception as e: log(f"BingX housekeep: {e}")
-            # перебудова списку монет — у фоні, сканування блоків не зупиняється
-            if rebuild["pools"]:
-                pools, rebuild["pools"] = rebuild["pools"], None
-                toks = tokens_of(pools); refresh_prices(pools); token_addrs = list(toks)
-                log(f"список монет оновлено у фоні: монет {len(toks)}, пулів {len(pools)}")
-            elif (time.time() - load_json(F_UNIVERSE, {"ts": 0})["ts"] > 24 * 3600 and time.time() - rebuild.get("tried", 0) > 1800
-                  and not (rebuild["thread"] and rebuild["thread"].is_alive())):
-                rebuild["tried"] = time.time()
-                rebuild["thread"] = threading.Thread(target=_rebuild, daemon=True); rebuild["thread"].start()
+            if time.time() - load_json(F_UNIVERSE, {"ts": 0})["ts"] > 24 * 3600:
+                pools = build_universe(); toks = tokens_of(pools); refresh_prices(pools)
+                token_addrs = list(toks)
         except KeyboardInterrupt:
             save_state(last); log("Зупинено"); return
         except Exception as e:
