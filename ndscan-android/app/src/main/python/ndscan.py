@@ -47,7 +47,8 @@ TARGET_PCT        = float(E("TARGET_PCT", 5))
 STOP_PCT          = float(E("STOP_PCT", 3))
 EVAL_H            = float(E("EVAL_H", 24))
 POLL_SEC          = float(E("POLL_SEC", 4))
-MAX_LAG           = int(E("MAX_LAG", 2000))             # відставання до N блоків дочитуємо; більше — перестрибуємо
+MAX_LAG           = int(E("MAX_LAG", 5000))             # відставання до N блоків дочитуємо; більше — перестрибуємо
+SPAN_MAIN, SPAN_BACKUP = 100, 10                         # eth_getLogs: блоків за запит на NodeReal / publicnode
 ADDR_CHUNK        = int(E("ADDR_CHUNK", 10))            # publicnode дозволяє макс 10 адрес у запиті
 COOLDOWN_MIN      = float(E("COOLDOWN_MIN", 30))        # не дублювати однаковий сигнал по монеті частіше
 TRACE_BLOCKS      = int(E("TRACE_BLOCKS", 40000))       # свіп з нової депозитки: скільки блоків назад шукати депозит
@@ -670,12 +671,35 @@ def track_outcomes():
     OPEN[:] = [s for s in OPEN if s["id"] not in done]
 
 # ------------------------- ГОЛОВНИЙ ЦИКЛ -------------------------
+def _logs(frm, to, addrs, topics):
+    """eth_getLogs: NodeReal великим діапазоном (1 повтор через 2 с); не відповів -> publicnode шматками по 10 блоків."""
+    global _rpc_last_note
+    q = lambda a, b: [{"fromBlock": hex(a), "toBlock": hex(b), "address": addrs, "topics": topics}]
+    last = None
+    if RPC_MAIN:
+        for attempt in range(2):
+            _count("nodereal")
+            try: return _rpc_call(RPC_MAIN, "eth_getLogs", q(frm, to))
+            except Exception as e:
+                last = e; _count("nodereal_fail")
+                if attempt == 0: time.sleep(2)
+        if time.time() - _rpc_last_note > 60:
+            _rpc_last_note = time.time()
+            log(f"NodeReal не відповів (eth_getLogs: {str(last)[:90].replace(RPC_KEY, '***')}) — publicnode по {SPAN_BACKUP} блоків")
+    out = []
+    for a in range(frm, to + 1, SPAN_BACKUP):
+        _count("publicnode")
+        try: out += _rpc_call(RPC_BACKUP, "eth_getLogs", q(a, min(to, a + SPAN_BACKUP - 1)))
+        except Exception as e:
+            _count("publicnode_fail")
+            raise RuntimeError(f"RPC fail eth_getLogs: {last} / {e}".replace(RPC_KEY or "\0", "***"))
+    return out
+
 def get_logs(frm, to, addresses, topics, chunk=None):
     chunk = chunk or ADDR_CHUNK
     out = []
     for i in range(0, len(addresses), chunk):
-        out += rpc("eth_getLogs", [{"fromBlock": hex(frm), "toBlock": hex(to),
-                                    "address": addresses[i:i + chunk], "topics": topics}])
+        out += _logs(frm, to, addresses[i:i + chunk], topics)
     return out
 
 def fetch_transfers(frm, to, token_addrs):
@@ -703,8 +727,10 @@ def scan():
     head = int(rpc("eth_blockNumber", []), 16)
     last = load_json(F_STATE, {}).get("last_block") or head - 5
     if head - last > MAX_LAG:
-        log(f"відставання {head - last} блоків > {MAX_LAG} — пропущено {head - MAX_LAG - last} блоків, дочитую останні {MAX_LAG}")
-        last = head - MAX_LAG
+        log(f"відставання {head - last} блоків > {MAX_LAG} — пропущено {head - last - 5} блоків, перескакую до свіжих")
+        last = head - 5
+    elif head - last > 50:
+        log(f"після перезапуску дочитую пропущені {head - last} блоків")
     t_prices = t_track = time.time()
     log(f"Старт v2.2. Монет: {len(toks)}, пулів: {len(pools)}, бірж. гаманців: {len(CEX)}, "
         f"депозитів: {len(DEPOSITS)}, у слежці: {len(WATCH)}")
@@ -712,7 +738,9 @@ def scan():
         f"макро-подій у календарі: {len(MC.load_events(DIR))}")
     log(MC.LONG_SHORT_NOTE)
     tg(f"✅ ndscan запущено: {len(toks)} монет, стежу за сигналами")
-    span, ok_streak, t_lag, t_catch, t_rpcstat = 10, 0, time.time(), 0.0, time.time()
+    span_max = SPAN_MAIN if RPC_MAIN else SPAN_BACKUP
+    span, ok_streak, t_lag, t_catch, t_rpcstat = span_max, 0, time.time(), 0.0, time.time()
+    lagstat = {"t": time.time(), "sum": 0, "n": 0, "blocks": 0}
     log(f"RPC: головний {'NodeReal' if RPC_MAIN else '— (ключ rpc_key не задано!)'}, запасний publicnode")
     rebuild = {"thread": None, "pools": None}
     def _rebuild():
@@ -722,12 +750,15 @@ def scan():
         STATUS["loop_ts"] = time.time()
         try:
             head = int(rpc("eth_blockNumber", []), 16)
+            lagstat["sum"] += max(0, head - last); lagstat["n"] += 1   # відставання на початку циклу
             if head - last > MAX_LAG:
                 log(f"відставання {head - last} блоків > {MAX_LAG} — пропущено {head - last - 5} блоків, перескакую до свіжих")
                 last = head - 5
             elif head - last > 50 and time.time() - t_catch > 60:
                 log(f"дочитую пропущені блоки: відставання {head - last}"); t_catch = time.time()
+            t_save = time.time()
             while last < head and not STOP:
+                STATUS["loop_ts"] = time.time()   # heartbeat і під час дочитування — watchdog не перезапускає
                 to = min(head, last + span)
                 try:
                     trs = fetch_transfers(last + 1, to, token_addrs)
@@ -739,10 +770,17 @@ def scan():
                     log(f"усі RPC не відповіли, повтор через 5 с ({str(e)[:120]})"); time.sleep(5); continue
                 handle_pool_flows(trs, pools, toks)
                 handle_transfers(trs, toks)
+                lagstat["blocks"] += to - last
                 last = to
+                STATUS.update(block=last, lag=head - last, block_ts=time.time())
+                if time.time() - t_save > 30: save_state(last); t_save = time.time()   # прогрес не губиться при перезапуску
                 ok_streak += 1
-                if ok_streak >= 30 and span < 20: span += 1; ok_streak = 0
+                if ok_streak >= 30 and span < span_max: span = min(span_max, span + 10); ok_streak = 0
             if time.time() - t_rpcstat > 3600: log(rpc_stats_line()); t_rpcstat = time.time()
+            if time.time() - lagstat["t"] > 900:
+                log(f"сканер за 15 хв: середнє відставання {lagstat['sum'] / max(1, lagstat['n']):.1f} блоків, "
+                    f"прочитано {lagstat['blocks']} блоків, діапазон {span}")
+                lagstat.update(t=time.time(), sum=0, n=0, blocks=0)
             if time.time() - t_lag > 600:
                 log(f"працюю: блок {last}, відставання {head - last}, діапазон {span}, у слежці {len(WATCH)}, депозитів {len(DEPOSITS)}")
                 t_lag = time.time()
