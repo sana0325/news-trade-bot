@@ -48,9 +48,23 @@ object BotState {
     fun update(f: (Status) -> Status) = _status.update(f)
 
     fun addLog(line: String) = _log.update { (it + line).takeLast(MAX_LOG) }
+    fun setLog(lines: List<String>) { _log.value = lines.takeLast(MAX_LOG) }
+
+    /** Помилка запису в Download/ndscan — показується в UI один раз. */
+    private val _storageError = MutableStateFlow<String?>(null)
+    val storageError: StateFlow<String?> = _storageError
+    @Volatile private var storageErrorShown = false
+    fun reportStorageError(msg: String) { if (!storageErrorShown) { storageErrorShown = true; _storageError.value = msg } }
+    fun dismissStorageError() { _storageError.value = null }
 }
 
 /** Python кличе onLog() з потоку бота (див. ndscan.LOG_CB). */
 class LogSink {
-    fun onLog(line: String) = BotState.addLog(line)
+    fun onLog(line: String) {
+        BotState.addLog(line)
+        PublicStore.log(line)
+    }
+
+    /** CSV-журнали з Python (trades / signals / nfp_journal) -> Download/ndscan, тільки дописування. */
+    fun onCsv(name: String, header: String, row: String) = PublicStore.csv(name, header, row)
 }

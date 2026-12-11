@@ -18,9 +18,9 @@ val ENV_FIELDS = listOf(
     "POLL_SEC" to "4",
 )
 
-const val DEFAULT_RPCS = "https://bsc-rpc.publicnode.com,https://bsc.drpc.org,https://bsc-dataseed.bnbchain.org,https://bsc-dataseed1.defibit.io,https://bsc-dataseed1.ninicoin.io,https://binance.llamarpc.com"
+const val NFP_DATES_DEFAULT = "2026-12-04, 2027-01-08, 2027-02-05, 2027-03-05"
 
-const val DEFAULT_LADDER = "100, 140, 200, 280, 400, 560, 800, 1100"
+const val DEFAULT_LADDER = "100, 140, 200, 280, 400, 560, 800, 1100, 1500, 2100, 3000, 4200, 6000, 8000, 10000"
 
 val SIGNAL_TYPES = listOf("CEX_IN", "CEX_OUT", "FRESH_BUY", "WATCH_OUT")
 
@@ -58,7 +58,7 @@ object Settings {
     fun envJson(ctx: Context): String {
         val p = secure(ctx)
         val o = JSONObject()
-        for ((k, def) in ENV_FIELDS + ("BSC_RPCS" to DEFAULT_RPCS))
+        for ((k, def) in ENV_FIELDS)
             o.put(k, p.getString("env_$k", def)?.replace(" ", "")?.trim().takeUnless { it.isNullOrEmpty() } ?: def)
         return o.toString()
     }
@@ -71,6 +71,35 @@ object Settings {
         }
         // Список гаманців бірж — конфіг, а не вивчений стан: оновлюється разом із застосунком.
         ctx.assets.open("seed/cex_wallets.json").use { i -> File(dir, "cex_wallets.json").outputStream().use { i.copyTo(it) } }
+    }
+
+    /** nfp_gold.json — секція налаштувань стратегії NFP Gold (решта параметрів — дефолти в nfp_gold.py). */
+    fun writeNfp(ctx: Context) {
+        val p = secure(ctx)
+        fun num(k: String, d: Double) = p.getString(k, null)?.trim()?.toDoubleOrNull() ?: d
+        val dates = JSONArray()
+        p.getString("nfp_dates", NFP_DATES_DEFAULT)!!.split(',', ' ', ';').map { it.trim() }
+            .filter { Regex("\\d{4}-\\d{2}-\\d{2}").matches(it) }.forEach { dates.put(it) }
+        File(ctx.filesDir, "nfp_gold.json").writeText(JSONObject()
+            .put("enabled", p.getBoolean("nfp_on", true))
+            .put("dry_run", p.getBoolean("nfp_dry_run", true))
+            .put("sizing", if (p.getBoolean("nfp_ladder", true)) "ladder" else "risk")
+            .put("margin_pct", num("nfp_margin_pct", 0.45))
+            .put("ladder_steps", JSONArray().apply {
+                val st = p.getString("nfp_ladder_steps", DEFAULT_LADDER)!!.split(',', ' ', ';').mapNotNull { it.trim().toDoubleOrNull() }
+                (st.ifEmpty { DEFAULT_LADDER.split(',').map { it.trim().toDouble() } }).forEach { put(it) }
+            })
+            .put("step_down_dd_pct", num("nfp_ladder_dd", 20.0))
+            .put("risk_pct", num("nfp_risk_pct", 3.0)).put("risk_per_oz_usd", num("nfp_risk_oz", 27.0))
+            .put("max_qty", num("nfp_max_qty", 2.0)).put("leverage", num("nfp_leverage", 20.0).toInt())
+            .put("threshold_usd", num("nfp_threshold", 3.0)).put("emergency_sl_usd", num("nfp_sl_usd", 25.0))
+            .put("nfp_dates", dates).toString(1))
+    }
+
+    /** Кнопка «Тест NFP»: потік NFP Gold підхоплює файл і запускає dry-run з релізом через 60 с. */
+    fun requestNfpTest(ctx: Context) {
+        writeNfp(ctx)
+        File(ctx.filesDir, "nfp_test_request").writeText(System.currentTimeMillis().toString())
     }
 
     /** tg.json і bingx_keys.json у filesDir — безпосередньо перед стартом Python. */
@@ -86,6 +115,8 @@ object Settings {
         File(dir, "okx_keys.json").delete()   // від старої версії на OKX
         val okx = File(dir, "bingx_keys.json")
         val key = p.getString("bx_key", "")!!.trim()
+        fun num(k: String, d: Double) = p.getString(k, null)?.trim()?.toDoubleOrNull() ?: d
+        writeNfp(ctx)
         if (key.isEmpty()) { okx.delete(); return }
         val types = JSONArray()
         SIGNAL_TYPES.filter { p.getBoolean("bx_type_$it", true) }.forEach { types.put(it) }

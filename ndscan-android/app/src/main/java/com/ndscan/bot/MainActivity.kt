@@ -55,6 +55,8 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         firstRun()
+        if (android.os.Build.VERSION.SDK_INT < 29 && checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) != android.content.pm.PackageManager.PERMISSION_GRANTED)
+            requestPermissions(arrayOf(android.Manifest.permission.WRITE_EXTERNAL_STORAGE), 7)   // Download/ndscan на Android 8–9
         setContent {
             MaterialTheme(colorScheme = darkColorScheme(primary = Green, background = Color(0xFF0E1116), surface = Color(0xFF161B22))) {
                 Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) { AppScreen() }
@@ -166,12 +168,19 @@ private fun duration(ms: Long): String {
 fun LogScreen() {
     val ctx = LocalContext.current
     val lines by BotState.log.collectAsStateWithLifecycle()
+    val storageError by BotState.storageError.collectAsStateWithLifecycle()
     val list = rememberLazyListState()
     LaunchedEffect(lines.size) { if (lines.isNotEmpty()) list.scrollToItem(lines.size - 1) }
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.fillMaxWidth().padding(8.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
             Text("Останні ${lines.size} рядків", color = Color.Gray, fontSize = 13.sp)
-            Button(onClick = { shareLog(ctx) }) { Text("Поділитися логом") }
+            Button(onClick = { shareLog(ctx) }) { Text("Поділитися логами") }
+        }
+        storageError?.let { err ->
+            Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("⚠️ $err", Modifier.weight(1f), color = Color(0xFFE57373), fontSize = 12.sp)
+                TextButton(onClick = { BotState.dismissStorageError() }) { Text("OK") }
+            }
         }
         if (lines.isEmpty()) Text("Лог з’явиться після старту бота. Повний лог — кнопка «Поділитися».",
             Modifier.padding(16.dp), color = Color.Gray)
@@ -182,6 +191,14 @@ fun LogScreen() {
 }
 
 private fun shareLog(ctx: android.content.Context) {
+    // Постійні файли з Download/ndscan: trades.csv і ndscan_log.txt
+    val uris = ArrayList(listOf("trades.csv", PublicStore.LOG).mapNotNull { PublicStore.uriFor(it) })
+    if (uris.isNotEmpty()) {
+        ctx.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+            type = "text/*"; putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris); addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }, "Поділитися логами"))
+        return
+    }
     val dir = ctx.filesDir
     val parts = listOf("log.txt.2", "log.txt.1", "log.txt").map { File(dir, it) }.filter { it.exists() }
     if (parts.isEmpty()) return
@@ -307,10 +324,10 @@ fun SettingsScreen() {
     var confirmReal by remember { mutableStateOf(false) }
 
     @Composable
-    fun Field(k: String, label: String, def: String = "", secret: Boolean = false, number: Boolean = false) {
+    fun Field(k: String, label: String, def: String = "", secret: Boolean = false, number: Boolean = false, lines: Int = 1) {
         OutlinedTextField(
             value = str(k, def), onValueChange = { fields[k] = it; saved = false }, label = { Text(label) },
-            singleLine = true, modifier = Modifier.fillMaxWidth(),
+            singleLine = lines == 1, minLines = lines, modifier = Modifier.fillMaxWidth(),
             visualTransformation = if (secret) PasswordVisualTransformation() else androidx.compose.ui.text.input.VisualTransformation.None,
             keyboardOptions = KeyboardOptions(keyboardType = if (number) KeyboardType.Decimal else KeyboardType.Text),
         )
@@ -351,15 +368,37 @@ fun SettingsScreen() {
         Text("Які сигнали торгувати:")
         SIGNAL_TYPES.forEach { ToggleRow("bx_type_$it", it, true) }
 
+        Section("NFP Gold (XAUT на виході Non-Farm Payrolls)")
+        ToggleRow("nfp_on", "Стратегія увімкнена", true)
+        ToggleRow("nfp_dry_run", "Dry-run (без реальних ордерів)", true)
+        ToggleRow("nfp_ladder", "Обсяг драбинкою (як у ndscan)", true)
+        if (flag("nfp_ladder", true)) {
+            Field("nfp_margin_pct", "Маржа, частка бази драбинки (0.45 = 45%)", "0.45", number = true)
+            Field("nfp_ladder_steps", "Сходинки балансу, $", DEFAULT_LADDER)
+            Field("nfp_ladder_dd", "Відкат при просадці, %", "20", number = true)
+        } else {
+            Field("nfp_risk_pct", "Ризик на угоду, % балансу", "3.0", number = true)
+            Field("nfp_risk_oz", "Ризик на 1 oz, $ (стоп + проковзування)", "27", number = true)
+        }
+        Field("nfp_max_qty", "Макс. обсяг, XAUT", "2", number = true)
+        Field("nfp_leverage", "Плече", "20", number = true)
+        Field("nfp_threshold", "Поріг руху, $", "3.0", number = true)
+        Field("nfp_sl_usd", "Аварійний стоп, $", "25", number = true)
+        Field("nfp_dates", "Дати NFP (через кому)", NFP_DATES_DEFAULT)
+        OutlinedButton(onClick = {
+            Settings.requestNfpTest(ctx)
+            android.widget.Toast.makeText(ctx, "Тест NFP: «реліз» через 60 с після того, як бот це побачить (бот має бути запущений). Дивіться Лог.", android.widget.Toast.LENGTH_LONG).show()
+        }, modifier = Modifier.fillMaxWidth()) { Text("Тест NFP (dry-run, реліз через 60 с)") }
+
         Section("Сканер (змінні оточення ndscan)")
         ENV_FIELDS.forEach { (k, def) -> Field("env_$k", k, def, number = true) }
-        Field("env_BSC_RPCS", "BSC RPC (через кому; свій ключ NodeReal/Ankr — першим)", DEFAULT_RPCS)
 
         Button(onClick = {
             p.edit().apply {
                 fields.forEach { (k, v) -> putString(k, v.trim()) }
                 flags.forEach { (k, v) -> putBoolean(k, v) }
-            }.apply()
+            }.commit()
+            Settings.writeNfp(ctx)   // NFP Gold перечитує конфіг щосекунди — без перезапуску бота
             saved = true
         }, modifier = Modifier.fillMaxWidth()) { Text("Зберегти") }
         if (saved) Text("Збережено. Діє після перезапуску бота (Стоп → Старт).", color = Green)

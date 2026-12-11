@@ -37,6 +37,7 @@ class BingX:
         self.k, self.s, self.demo = key, secret, demo
         self.base = self.DEMO if demo else self.LIVE
         self.S = requests.Session()
+        self.offset_ms = 0   # зсув до годинника сервера BingX (NFP Gold синхронізує)
 
     def req(self, method, path, params=None, auth=True):
         """Підпис: параметри за абеткою, key=value без кодування, HMAC-SHA256 hex; у URL кодуються лише JSON-значення."""
@@ -44,7 +45,7 @@ class BingX:
         for attempt in range(3):
             p = {k: v for k, v in (params or {}).items() if v is not None}
             if auth:
-                p["timestamp"] = int(time.time() * 1000)
+                p["timestamp"] = int(time.time() * 1000) + self.offset_ms
                 p["recvWindow"] = 5000
             items = sorted((k, str(v)) for k, v in p.items())
             raw = "&".join(f"{k}={v}" for k, v in items)
@@ -119,9 +120,20 @@ def ladder_eval(bal, steps, st, dd_pct):
     return base, st, note
 
 
+def _nfp_pause(data_dir):
+    try:
+        from nfp_gold import nfp_pause_active
+        for d in (data_dir, os.path.dirname(os.path.abspath(data_dir))):   # моментум торгує з підтеки momentum/
+            if os.path.exists(os.path.join(d, "nfp_gold.json")): return nfp_pause_active(d)
+        return False
+    except Exception:
+        return False
+
+
 class Trader:
     def __init__(self, cfg_path, data_dir, log, window_h=6, eval_h=24, target=5, stop=3):
         cfg = json.load(open(cfg_path, encoding="utf-8-sig"))
+        self.data_dir = data_dir
         self.log, self.window_h, self.eval_h, self.target, self.stop = log, window_h, eval_h, target, stop
         self.enabled = cfg.get("enabled", True)
         self.usd = float(cfg.get("trade_usd", 50))
@@ -231,6 +243,8 @@ class Trader:
     def on_signal(self, typ, symbol, dirn, sid):
         if not self.enabled or typ not in self.types or dirn not in ("LONG", "SHORT"): return
         tag = f"BingX {typ} {dirn} {symbol}"
+        if _nfp_pause(self.data_dir):
+            self.log(f"{tag}: [NFP Gold] пауза нових входів 15:20–15:32 (відкриті позиції не чіпаються) — пропуск"); return
         ev_key = f"{symbol}|{dirn}"
         if time.time() - self.last.get(ev_key, 0) < self.window_h * 3600:
             self.log(f"{tag}: та сама подія (<{self.window_h:g}г від попередньої угоди) — пропуск"); return
@@ -295,6 +309,9 @@ class Trader:
             w = csv.DictWriter(f, self.CSV_HEAD)
             if new: w.writeheader()
             w.writerow({k: row.get(k, "") for k in self.CSV_HEAD})
+        try:
+            import pubsink; pubsink.csv_row("trades.csv", self.CSV_HEAD, row)   # копія в Download/ndscan
+        except Exception: pass
 
     @staticmethod
     def _now(): return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")

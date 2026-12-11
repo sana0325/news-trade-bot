@@ -30,7 +30,7 @@ import requests
 E = os.environ.get
 RPCS = [u for u in E("BSC_RPCS", "https://bsc-rpc.publicnode.com,https://bsc.drpc.org,"
                           "https://bsc-dataseed.bnbchain.org,https://bsc-dataseed1.defibit.io,"
-                          "https://bsc-dataseed1.ninicoin.io,https://binance.llamarpc.com").split(",") if u]
+                          "https://bsc-dataseed1.ninicoin.io").split(",") if u and "llamarpc" not in u]   # llamarpc більше не існує
 MIN_USD           = float(E("MIN_USD", 30000))          # мін. сума події, $
 MIN_PCT_MCAP      = float(E("MIN_PCT_MCAP", 0.5))       # або мін. % від капіталізації (але не менше $5K)
 MIN_MCAP          = float(E("MIN_MCAP", 15000000))      # мін. капіталізація токену, $ (якщо відома на DexScreener)
