@@ -150,6 +150,11 @@ class Trader:
         self.f_ladder = os.path.join(data_dir, "trader_state.json")
         self.ladder = self._load(self.f_ladder, {})  # драбинка: пік, сходинка, рівень відновлення
         self.trades = self._load(self.f_open, {})   # symbol (BTC-USDT) -> trade
+        # Чергування: після N мінусів поспіль перевертаємо напрям сигналів; після N мінусів поспіль у
+        # перевернутому режимі — повертаємось до звичайного. 0 = вимкнено.
+        self.flip_n = int(cfg.get("flip_after_losses", 3))
+        self.f_flip = os.path.join(data_dir, "flip_state.json")
+        self.flip = self._load(self.f_flip, {"invert": False, "losses": 0})
         self.last = self._load(self.f_last, {})     # "symbol|dir" -> ts останньої угоди
         dual = self.api.req("GET", "/openApi/swap/v1/positionSide/dual") or {}
         self.hedge = str(dual.get("dualSidePosition")).lower() == "true"
@@ -173,6 +178,9 @@ class Trader:
             self.log(f"BingX драбинка: сходинки {[f'{x:g}' for x in self.steps]}, маржа {self.margin_pct * 100:g}% бази, "
                      f"відкат при просадці {self.dd_pct:g}%")
             self._position_size("старт", self._closed_balance(bal))
+        if self.flip_n > 0:
+            self.log(f"BingX чергування: після {self.flip_n} мінусів поспіль міняю режим | зараз "
+                     f"{'ПРОТИ сигналів' if self.flip['invert'] else 'ЗА сигналами'}, мінусів поспіль {self.flip['losses']}")
 
     def _balance_row(self):
         """Рядок балансу ф'ючерсного акаунта: USDT (на демо — VST)."""
@@ -261,6 +269,10 @@ class Trader:
         if spread_pct > self.max_spread_pct:
             self.log(f"{tag}: занадто широкий спред {spread_pct:.2f}% > {self.max_spread_pct}% — пропуск"); return
 
+        sig_dir = dirn
+        if self.flip_n > 0 and self.flip.get("invert"):
+            dirn = "SHORT" if dirn == "LONG" else "LONG"
+            tag = f"BingX {typ} {sig_dir}->{dirn} (проти сигналу) {symbol}"
         short = dirn == "SHORT"
         ref_px = bid_px if short else ask_px
         lot, tick = _step(c.get("quantityPrecision", 0)), _step(c.get("pricePrecision", 4))
@@ -290,7 +302,7 @@ class Trader:
         r = self.api.req("POST", "/openApi/swap/v2/trade/order", order) or {}
         r = r.get("order", r)
         self.trades[sym] = {
-            "symbol": symbol, "sid": sid, "type": typ, "dir": dirn, "ts": time.time(),
+            "symbol": symbol, "sid": sid, "type": typ, "dir": dirn, "sig_dir": sig_dir, "ts": time.time(),
             "px": ref_px, "sz": qty, "usd": actual_usd, "tp": tp, "sl": sl,
             "posSide": pos_side, "ordId": str(r.get("orderID") or r.get("orderId") or "")
         }
@@ -328,6 +340,20 @@ class Trader:
                   usd=tr.get("usd", self.usd), open_px=tr["px"], tp=tr["tp"], sl=tr["sl"], close_px=close_px,
                   pnl_usdt=pnl, how=how, minutes=round((time.time() - tr["ts"]) / 60), signal_id=tr["sid"])
         self.log(f"💰 BingX {tr['symbol']} закрито ({how}): PnL {pnl} USDT")
+        self._flip_update(pnl)
+
+    def _flip_update(self, pnl):
+        if self.flip_n <= 0 or pnl == "": return       # PnL невідомий — лічильник не чіпаємо
+        st = self.flip
+        if pnl < 0: st["losses"] = st.get("losses", 0) + 1
+        elif pnl > 0: st["losses"] = 0
+        mode = lambda: "ПРОТИ сигналів" if st["invert"] else "ЗА сигналами"
+        if st["losses"] >= self.flip_n:
+            st["invert"], st["losses"] = not st.get("invert"), 0
+            self.log(f"🔄 BingX: {self.flip_n} мінуси поспіль — перемикаю режим: тепер {mode()}")
+        else:
+            self.log(f"BingX чергування: режим {mode()}, мінусів поспіль {st['losses']}/{self.flip_n}")
+        self._atomic_dump(self.f_flip, st)
 
     def _match(self, p, sym, tr):
         if p.get("symbol") != sym or _f(p.get("positionAmt")) == 0: return False
