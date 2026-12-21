@@ -156,7 +156,7 @@ class Trader:
         # Підтвердження свічковим патерном (5m BingX): немає патерну за напрямом угоди — не входимо.
         self.pat_on = bool(cfg.get("pattern_confirm", True))
         self.pat_tf = str(cfg.get("pattern_tf", "5m"))
-        self.pat_wait = float(cfg.get("pattern_wait_min", 15))
+        self.pat_wait = float(cfg.get("pattern_wait_min", 0))
         self.pending, self.lock = set(), threading.RLock()
         self.f_flip = os.path.join(data_dir, "flip_state.json")
         self.flip = self._load(self.f_flip, {"invert": False, "losses": 0})
@@ -184,7 +184,7 @@ class Trader:
                      f"відкат при просадці {self.dd_pct:g}%")
             self._position_size("старт", self._closed_balance(bal))
         if self.pat_on:
-            self.log(f"BingX підтвердження патерном: свічки {self.pat_tf}, чекаю до {self.pat_wait:g} хв, без патерну — пропуск")
+            self.log(f"BingX підтвердження патерном: свічки {self.pat_tf}, {f"чекаю до {self.pat_wait:g} хв" if self.pat_wait > 0 else "тільки закриті свічки, без очікування"}, без патерну — пропуск")
         if self.flip_n > 0:
             self.log(f"BingX чергування: після {self.flip_n} мінусів поспіль міняю режим | зараз "
                      f"{'ПРОТИ сигналів' if self.flip['invert'] else 'ЗА сигналами'}, мінусів поспіль {self.flip['losses']}")
@@ -307,7 +307,7 @@ class Trader:
                             return
                 except Exception as e: self.log(f"{tag}: свічки: {e}")
                 if time.time() >= deadline:
-                    self.log(f"{tag}: за {self.pat_wait:g} хв патерну {'бичачого' if dirn == 'LONG' else 'ведмежого'} немає — пропуск")
+                    self.log(f"{tag}: {'за ' + format(self.pat_wait, 'g') + ' хв ' if self.pat_wait > 0 else 'на закритих свічках '}патерну {'бичачого' if dirn == 'LONG' else 'ведмежого'} немає — пропуск")
                     self._csv(event="SKIP_NOPATTERN", time_utc=self._now(), symbol=symbol, type=typ, dir=dirn, signal_id=sid)
                     return
                 time.sleep(20)
