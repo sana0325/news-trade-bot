@@ -19,7 +19,7 @@ bingx_trader — автоторгівля сигналами ndscan на BingX (
 Угоди: trades.json (відкриті), trades.csv (журнал: рядок OPEN при вході, CLOSE з PnL при виході).
 Драбинка: trader_state.json (пік балансу, активна сходинка, рівень відновлення після відкату).
 """
-import csv, hmac, hashlib, json, math, os, time
+import csv, hmac, hashlib, json, math, os, threading, time
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_DOWN, ROUND_UP
 from urllib.parse import quote
@@ -153,6 +153,11 @@ class Trader:
         # Чергування: після N мінусів поспіль перевертаємо напрям сигналів; після N мінусів поспіль у
         # перевернутому режимі — повертаємось до звичайного. 0 = вимкнено.
         self.flip_n = int(cfg.get("flip_after_losses", 3))
+        # Підтвердження свічковим патерном (5m BingX): немає патерну за напрямом угоди — не входимо.
+        self.pat_on = bool(cfg.get("pattern_confirm", True))
+        self.pat_tf = str(cfg.get("pattern_tf", "5m"))
+        self.pat_wait = float(cfg.get("pattern_wait_min", 15))
+        self.pending, self.lock = set(), threading.RLock()
         self.f_flip = os.path.join(data_dir, "flip_state.json")
         self.flip = self._load(self.f_flip, {"invert": False, "losses": 0})
         self.last = self._load(self.f_last, {})     # "symbol|dir" -> ts останньої угоди
@@ -178,6 +183,8 @@ class Trader:
             self.log(f"BingX драбинка: сходинки {[f'{x:g}' for x in self.steps]}, маржа {self.margin_pct * 100:g}% бази, "
                      f"відкат при просадці {self.dd_pct:g}%")
             self._position_size("старт", self._closed_balance(bal))
+        if self.pat_on:
+            self.log(f"BingX підтвердження патерном: свічки {self.pat_tf}, чекаю до {self.pat_wait:g} хв, без патерну — пропуск")
         if self.flip_n > 0:
             self.log(f"BingX чергування: після {self.flip_n} мінусів поспіль міняю режим | зараз "
                      f"{'ПРОТИ сигналів' if self.flip['invert'] else 'ЗА сигналами'}, мінусів поспіль {self.flip['losses']}")
@@ -261,7 +268,57 @@ class Trader:
         sym = c["symbol"]
         if sym in self.trades: self.log(f"{tag}: вже є позиція — пропуск"); return
         if len(self.trades) >= self.max_pos: self.log(f"{tag}: ліміт {self.max_pos} позицій — пропуск"); return
+        if sym in self.pending: self.log(f"{tag}: вже чекаю патерн по цій монеті — пропуск"); return
 
+        sig_dir = dirn
+        if self.flip_n > 0 and self.flip.get("invert"):
+            dirn = "SHORT" if dirn == "LONG" else "LONG"
+            tag = f"BingX {typ} {sig_dir}->{dirn} (проти сигналу) {symbol}"
+        if not self.pat_on:
+            with self.lock: self._open(typ, symbol, dirn, sig_dir, sid, c, tag, ev_key, "")
+            return
+        self.pending.add(sym)
+        threading.Thread(target=self._await_pattern, args=(typ, symbol, dirn, sig_dir, sid, c, tag, ev_key),
+                         daemon=True, name=f"pat-{sym}").start()
+
+    def _candles(self, sym):
+        """Закриті свічки від старої до нової (v3 віддає від нової до старої, перша ще формується)."""
+        d = self.api.req("GET", "/openApi/swap/v3/quote/klines", {"symbol": sym, "interval": self.pat_tf, "limit": 25}, auth=False) or []
+        ks = [dict(o=_f(k["open"]), h=_f(k["high"]), l=_f(k["low"]), c=_f(k["close"]), t=int(k["time"])) for k in d]
+        ks.sort(key=lambda k: k["t"])
+        tf_ms = {"1m": 60, "3m": 180, "5m": 300, "15m": 900, "30m": 1800, "1h": 3600}.get(self.pat_tf, 300) * 1000
+        now = time.time() * 1000
+        return [k for k in ks if k["t"] + tf_ms <= now]
+
+    def _await_pattern(self, typ, symbol, dirn, sig_dir, sid, c, tag, ev_key):
+        import candle_patterns
+        sym = c["symbol"]
+        try:
+            deadline, last_t = time.time() + self.pat_wait * 60, None
+            while True:
+                try:
+                    ks = self._candles(sym)
+                    if ks and ks[-1]["t"] != last_t:
+                        last_t = ks[-1]["t"]
+                        pat = candle_patterns.find(ks, dirn)
+                        if pat:
+                            self.log(f"🕯 {tag}: патерн «{pat}» ({self.pat_tf}) — входжу")
+                            with self.lock: self._open(typ, symbol, dirn, sig_dir, sid, c, tag, ev_key, pat)
+                            return
+                except Exception as e: self.log(f"{tag}: свічки: {e}")
+                if time.time() >= deadline:
+                    self.log(f"{tag}: за {self.pat_wait:g} хв патерну {'бичачого' if dirn == 'LONG' else 'ведмежого'} немає — пропуск")
+                    self._csv(event="SKIP_NOPATTERN", time_utc=self._now(), symbol=symbol, type=typ, dir=dirn, signal_id=sid)
+                    return
+                time.sleep(20)
+        finally:
+            self.pending.discard(sym)
+
+    def _open(self, typ, symbol, dirn, sig_dir, sid, c, tag, ev_key, pat):
+        sym = c["symbol"]
+        if sym in self.trades: self.log(f"{tag}: вже є позиція — пропуск"); return
+        if len(self.trades) >= self.max_pos: self.log(f"{tag}: ліміт {self.max_pos} позицій — пропуск"); return
+        if _nfp_pause(self.data_dir): self.log(f"{tag}: [NFP Gold] пауза — пропуск"); return
         bid_px, ask_px = self._book(sym)
         if not (bid_px and ask_px): self.log(f"{tag}: немає bid/ask — пропуск"); return
         mid_px = (bid_px + ask_px) / 2
@@ -269,10 +326,6 @@ class Trader:
         if spread_pct > self.max_spread_pct:
             self.log(f"{tag}: занадто широкий спред {spread_pct:.2f}% > {self.max_spread_pct}% — пропуск"); return
 
-        sig_dir = dirn
-        if self.flip_n > 0 and self.flip.get("invert"):
-            dirn = "SHORT" if dirn == "LONG" else "LONG"
-            tag = f"BingX {typ} {sig_dir}->{dirn} (проти сигналу) {symbol}"
         short = dirn == "SHORT"
         ref_px = bid_px if short else ask_px
         lot, tick = _step(c.get("quantityPrecision", 0)), _step(c.get("pricePrecision", 4))
@@ -302,14 +355,14 @@ class Trader:
         r = self.api.req("POST", "/openApi/swap/v2/trade/order", order) or {}
         r = r.get("order", r)
         self.trades[sym] = {
-            "symbol": symbol, "sid": sid, "type": typ, "dir": dirn, "sig_dir": sig_dir, "ts": time.time(),
+            "symbol": symbol, "sid": sid, "type": typ, "dir": dirn, "sig_dir": sig_dir, "pattern": pat, "ts": time.time(),
             "px": ref_px, "sz": qty, "usd": actual_usd, "tp": tp, "sl": sl,
             "posSide": pos_side, "ordId": str(r.get("orderID") or r.get("orderId") or "")
         }
         self.last[ev_key] = time.time()
         self._save()
         self._csv(event="OPEN", time_utc=self._now(), symbol=symbol, type=typ, dir=dirn, sz=qty, usd=actual_usd,
-                  open_px=ref_px, tp=tp, sl=sl, signal_id=sid)
+                  open_px=ref_px, tp=tp, sl=sl, how=pat, signal_id=sid)
         self.log(f"✅ {tag}: відкрито {qty:g} (~{actual_usd:g}$) по ~{ref_px} (спред {spread_pct:.2f}%) | TP {tp} SL {sl}")
 
     CSV_HEAD = ["event", "time_utc", "symbol", "type", "dir", "sz", "usd", "open_px", "tp", "sl",
@@ -361,6 +414,9 @@ class Trader:
         return p.get("positionSide") == tr.get("posSide")
 
     def housekeep(self):
+        with self.lock: self._housekeep()
+
+    def _housekeep(self):
         if not self.trades: return
         positions = self.api.req("GET", "/openApi/swap/v2/user/positions") or []
         for sym, tr in list(self.trades.items()):
