@@ -14,6 +14,7 @@ _state = "stopped"     # stopped / running / restarting
 _started = 0.0
 _hb_thread = None
 _nfp_thread = None
+_fund_thread = None
 _alive_ts = 0.0        # для watchdog: потік живий, навіть якщо чекає перезапуску
 
 
@@ -43,7 +44,7 @@ def _sleep(sec):
 
 def run(data_dir, env_json, sink):
     """Блокує потік до stop(). sink.onLog(str) — рядки логу в UI."""
-    global _stop, _state, _started, _hb_thread, _alive_ts, _nfp_thread
+    global _stop, _state, _started, _hb_thread, _alive_ts, _nfp_thread, _fund_thread
     _stop = False
     _started = time.time()
     _setup(data_dir, env_json)
@@ -56,6 +57,9 @@ def run(data_dir, env_json, sink):
     if _nfp_thread is None or not _nfp_thread.is_alive():
         _nfp_thread = threading.Thread(target=_nfp, args=(data_dir, sink), daemon=True)
         _nfp_thread.start()
+    if _fund_thread is None or not _fund_thread.is_alive():
+        _fund_thread = threading.Thread(target=_funding, args=(data_dir, sink), daemon=True, name="funding")
+        _fund_thread.start()
     while not _stop:
         m = None
         try:
@@ -87,6 +91,23 @@ def _nfp(data_dir, sink):
         nfp_gold.run_loop(data_dir, lambda line: _log(_mod, sink, line), lambda t: _tg(_mod, t), lambda: _stop)
     except BaseException:
         _log(_mod, sink, "[NFP Gold] " + traceback.format_exc().strip().splitlines()[-1])
+
+
+def _funding(data_dir, sink):
+    """FUNDING в окремому потоці; власний таймер за часом сервера, не залежить від ndscan і NFP."""
+    try:
+        import funding
+        funding.run_loop(data_dir, lambda line: _log(_mod, sink, line), lambda: _stop)
+    except BaseException:
+        _log(_mod, sink, "[FUNDING] " + traceback.format_exc().strip().splitlines()[-1])
+
+
+def funding_stats(data_dir):
+    try:
+        import funding
+        return funding.stats(data_dir)
+    except Exception:
+        return traceback.format_exc()
 
 
 def stop():

@@ -390,6 +390,24 @@ fun SettingsScreen() {
             android.widget.Toast.makeText(ctx, "Тест NFP: «реліз» через 60 с після того, як бот це побачить (бот має бути запущений). Дивіться Лог.", android.widget.Toast.LENGTH_LONG).show()
         }, modifier = Modifier.fillMaxWidth()) { Text("Тест NFP (dry-run, реліз через 60 с)") }
 
+        Section("FUNDING (шорт перед негативним фандингом)")
+        ToggleRow("fd_on", "FUNDING увімкнено", false)
+        ToggleRow("fd_dry_run", "Сухий режим (без реальних ордерів)", true)
+        Field("fd_notional", "NOTIONAL, USDT", "100", number = true)
+        Field("fd_leverage", "Плече", "5", number = true)
+        Field("fd_threshold", "Поріг фандингу, % (0.9 = -0.9% і нижче)", "0.9", number = true)
+        Field("fd_min_vol", "Мін. 24h обсяг, USDT", "1000000", number = true)
+        Field("fd_enter_sec", "ENTER_SEC (вхід за N с до нарахування)", "5", number = true)
+        Field("fd_exit_sec", "EXIT_SEC (вихід через N с після)", "60", number = true)
+        Field("fd_max_n", "Макс. угод на нарахування", "2", number = true)
+        var fdStats by remember { mutableStateOf("") }
+        OutlinedButton(onClick = {
+            fdStats = runCatching {
+                Python.getInstance().getModule("runner").callAttr("funding_stats", ctx.filesDir.absolutePath).toString()
+            }.getOrElse { "Помилка: $it" }
+        }, modifier = Modifier.fillMaxWidth()) { Text("Статистика FUNDING") }
+        if (fdStats.isNotEmpty()) Text(fdStats, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+
         Section("Сканер (змінні оточення ndscan)")
         ENV_FIELDS.forEach { (k, def) -> Field("env_$k", k, def, number = true) }
 
@@ -398,6 +416,7 @@ fun SettingsScreen() {
                 fields.forEach { (k, v) -> putString(k, v.trim()) }
                 flags.forEach { (k, v) -> putBoolean(k, v) }
             }.commit()
+            Settings.writeFunding(ctx)
             Settings.writeNfp(ctx)   // NFP Gold перечитує конфіг щосекунди — без перезапуску бота
             saved = true
         }, modifier = Modifier.fillMaxWidth()) { Text("Зберегти") }

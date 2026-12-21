@@ -96,6 +96,23 @@ object Settings {
             .put("nfp_dates", dates).toString(1))
     }
 
+    /** funding.json — модуль FUNDING (перечитується щосекунди, без перезапуску бота). */
+    fun writeFunding(ctx: Context) {
+        val p = secure(ctx)
+        fun num(k: String, d: Double) = p.getString(k, null)?.trim()?.replace(" ", "")?.toDoubleOrNull() ?: d
+        File(ctx.filesDir, "funding.json").writeText(JSONObject()
+            .put("enabled", p.getBoolean("fd_on", false))
+            .put("dry_run", p.getBoolean("fd_dry_run", true))
+            .put("notional_usdt", num("fd_notional", 100.0))
+            .put("leverage", num("fd_leverage", 5.0).toInt())
+            .put("threshold_pct", num("fd_threshold", 0.9))
+            .put("min_volume_usdt", num("fd_min_vol", 1_000_000.0))
+            .put("enter_sec", num("fd_enter_sec", 5.0))
+            .put("exit_sec", num("fd_exit_sec", 60.0))
+            .put("max_per_funding", num("fd_max_n", 2.0).toInt())
+            .toString(1))
+    }
+
     /** Кнопка «Тест NFP»: потік NFP Gold підхоплює файл і запускає dry-run з релізом через 60 с. */
     fun requestNfpTest(ctx: Context) {
         writeNfp(ctx)
@@ -117,6 +134,7 @@ object Settings {
         val key = p.getString("bx_key", "")!!.trim()
         fun num(k: String, d: Double) = p.getString(k, null)?.trim()?.toDoubleOrNull() ?: d
         writeNfp(ctx)
+        writeFunding(ctx)
         if (key.isEmpty()) { okx.delete(); return }
         val types = JSONArray()
         SIGNAL_TYPES.filter { p.getBoolean("bx_type_$it", true) }.forEach { types.put(it) }
