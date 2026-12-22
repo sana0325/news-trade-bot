@@ -147,6 +147,7 @@ object Settings {
             .put("lever", p.getString("bx_lever", "3")!!.toIntOrNull() ?: 3)
             .put("max_pos", p.getString("bx_max_pos", "3")!!.toIntOrNull() ?: 3)
             .put("max_spread_pct", p.getString("bx_max_spread", "1.0")!!.toDoubleOrNull() ?: 1.0)
+            .put("pattern_confirm", p.getBoolean("bx_pattern", true))
             .put("types", types)
             .put("auto_ladder", p.getBoolean("bx_auto_ladder", true))
             .put("margin_pct", p.getString("bx_margin_pct", "0.45")!!.toDoubleOrNull() ?: 0.45)

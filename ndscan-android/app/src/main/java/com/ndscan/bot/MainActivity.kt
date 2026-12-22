@@ -365,6 +365,9 @@ fun SettingsScreen() {
         Field("bx_lever", "Плече", "3", number = true)
         Field("bx_max_pos", "Макс. одночасних позицій", "3", number = true)
         Field("bx_max_spread", "Макс. спред, %", "1.0", number = true)
+        ToggleRow("bx_pattern", "Вхід лише зі свічковим патерном", true)
+        Text("Вимкнено — бот входить за кожним сигналом, а патерн лише записує в trades.csv.",
+            color = Color.Gray, fontSize = 12.sp)
         Text("Які сигнали торгувати:")
         SIGNAL_TYPES.forEach { ToggleRow("bx_type_$it", it, true) }
 

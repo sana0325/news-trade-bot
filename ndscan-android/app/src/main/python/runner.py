@@ -97,7 +97,7 @@ def _funding(data_dir, sink):
     """FUNDING в окремому потоці; власний таймер за часом сервера, не залежить від ndscan і NFP."""
     try:
         import funding
-        funding.run_loop(data_dir, lambda line: _log(_mod, sink, line), lambda: _stop)
+        funding.run_loop(data_dir, lambda line: _log(_mod, sink, line), lambda: _stop, lambda t: _tg(_mod, t))
     except BaseException:
         _log(_mod, sink, "[FUNDING] " + traceback.format_exc().strip().splitlines()[-1])
 

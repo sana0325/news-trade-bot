@@ -28,6 +28,10 @@ jobs:
         with:
           python-version: "3.11"
 
+      # Chaquopy не зупиняє збірку на синтаксичній помилці — бот на телефоні просто мовчки не торгує.
+      - name: Check Python 3.11 syntax
+        run: PYTHONPYCACHEPREFIX=/tmp/pyc python -m py_compile app/src/main/python/*.py
+
       - uses: android-actions/setup-android@v3
         with:
           packages: "platform-tools platforms;android-35 build-tools;35.0.0"

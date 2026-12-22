@@ -22,9 +22,18 @@ FEE_PCT = 0.07
 JOURNAL_HEAD = ["time_utc", "mode", "symbol", "interval_h", "funding_pct", "entry", "qty", "limits", "limit_src",
                 "exit_how", "exit_px", "gross_pct", "net_pct", "note"]
 
+BUSY = set()     # монети, де FUNDING зараз торгує реально; ndscan їх пропускає
+
+
+def is_busy(sym): return sym in BUSY
+
 
 class Funding:
-    def __init__(self, data_dir, log):
+    def __init__(self, data_dir, log, tg=None):
+        self.tg = lambda t: tg("[FUNDING] " + t) if tg else None
+        self.f_open = os.path.join(data_dir, "funding_open.json")   # незакриті реальні угоди — для добору після збою
+        self.open_lock = threading.Lock()
+        self.last_recover = 0.0
         self.dir = data_dir
         self.log = lambda *a: log("[FUNDING] " + " ".join(str(x) for x in a))
         self.cfg_path = os.path.join(data_dir, "funding.json")
@@ -114,7 +123,9 @@ class Funding:
             got = self.planned.setdefault(nft, set())
             if s in got or s in self.active: continue
             if len(got) >= int(cfg["max_per_funding"]): break
-            if not self._free(s): continue
+            if not cfg["dry_run"]: BUSY.add(s)      # спершу бронюємо, потім перевіряємо — щоб не зіткнутись з ndscan
+            if not self._free(s):
+                BUSY.discard(s); continue
             got.add(s)
             self.active.add(s)
             self.log(f"кандидат {s}: фандинг {rate * 100:.3f}%, обсяг 24h {v / 1e6:.1f}M, до нарахування {(nft - now) / 1000:.0f} с")
@@ -123,8 +134,7 @@ class Funding:
     def _free(self, s):
         """Немає позиції/ордерів на монеті (зокрема від ndscan)."""
         try:
-            tr = self._load(os.path.join(self.dir, "trades.json"), {})
-            if s in tr: self.log(f"{s}: ndscan має позицію — пропуск"); return False
+            if self._ndscan_has(s): self.log(f"{s}: ndscan має позицію — пропуск"); return False
             api = self._api()
             if not api: return True
             pos = api.req("GET", "/openApi/swap/v2/user/positions", {"symbol": s}) or []
@@ -144,6 +154,47 @@ class Funding:
             self.log(f"{s}: збій потоку угоди: " + traceback.format_exc().strip().splitlines()[-1])
         finally:
             self.active.discard(s)
+            BUSY.discard(s)
+
+    def _mark_open(self, s, qty):
+        """qty=None — угоду закрито."""
+        with self.open_lock:
+            d = self._load(self.f_open, {})
+            if qty is None: d.pop(s, None)
+            else: d[s] = qty
+            tmp = self.f_open + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fp: json.dump(d, fp)
+            os.replace(tmp, self.f_open)
+
+    def recover(self):
+        """Закрити шорти FUNDING, що лишились після падіння застосунку або невдалого закриття."""
+        for s, qty in list(self._load(self.f_open, {}).items()):
+            if s in self.active: continue
+            api = self._api()
+            if not api: return
+            if self._ndscan_has(s):
+                self.log(f"{s}: незакрита угода FUNDING, але на монеті вже є позиція ndscan — перевір вручну")
+                self.tg(f"‼️ {s}: перевір позицію вручну"); self._mark_open(s, None); continue
+            try:
+                ps = self._side(api)
+                rest = min(self._pos_amt(api, s, ps), qty)
+                if rest > 0:
+                    self._cancel(api, s)
+                    c = self._contracts().get(s) or {}
+                    self._market_close(api, s, ps, rest, max(0, int(c.get("quantityPrecision", 0))))
+                    if self._pos_amt(api, s, ps) > 0: raise BingXError("позиція лишилась")
+                    self.log(f"{s}: незакритий шорт {rest:g} закрито по ринку"); self.tg(f"{s}: незакритий шорт закрито по ринку")
+                self._mark_open(s, None)
+            except Exception as e:
+                self.log(f"‼️ {s}: не вдалося дозакрити ({e}) — повторю через 30 с")
+
+    def _side(self, api):
+        if self.hedge is None:
+            dual = api.req("GET", "/openApi/swap/v1/positionSide/dual") or {}
+            self.hedge = str(dual.get("dualSidePosition")).lower() == "true"
+        return "SHORT" if self.hedge else "BOTH"
+
+    def _ndscan_has(self, s): return s in self._load(os.path.join(self.dir, "trades.json"), {})
 
     def _wait_until(self, ms):
         while True:
@@ -187,15 +238,17 @@ class Funding:
         f = abs(rate)
         interval = self._interval_h(s, nft)
         if not dry:
-            if self.hedge is None:
-                dual = api.req("GET", "/openApi/swap/v1/positionSide/dual") or {}
-                self.hedge = str(dual.get("dualSidePosition")).lower() == "true"
-            ps = "SHORT" if self.hedge else "BOTH"
+            ps = self._side(api)
+            try: api.req("POST", "/openApi/swap/v2/trade/marginType", {"symbol": s, "marginType": "ISOLATED"})
+            except BingXError as e: self.log(f"{s}: ізольовану маржу не встановлено ({e}) — продовжую")
             try: api.req("POST", "/openApi/swap/v2/trade/leverage", {"symbol": s, "side": ps, "leverage": int(cfg["leverage"])})
             except BingXError as e: self.log(f"{s}: плече не встановлено ({e}) — продовжую")
         else:
             ps = "SHORT"
 
+        if not dry:      # ndscan міг встигнути зайти між скануванням і бронюванням
+            self._wait_until(nft - (cfg["enter_sec"] + 3) * 1000)
+            if not self._free(s): return
         self._wait_until(nft - cfg["enter_sec"] * 1000)
         row = dict(time_utc=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"), mode=mode, symbol=s,
                    interval_h=interval, funding_pct=round(rate * 100, 4))
@@ -209,6 +262,8 @@ class Funding:
         fmt = lambda q: f"{q:.{qp}f}"
         parts = [_round(qty / 3, lot), _round(qty / 3, lot)]
         parts.append(_round(qty - parts[0] - parts[1], lot))
+        if parts[0] < _f(c.get("tradeMinQuantity")) or parts[0] * bid * 0.95 < _f(c.get("tradeMinUSDT")):
+            parts = [0.0, 0.0, qty]      # третина менша за мін. лот — один ліміт на весь обсяг
 
         if dry:
             entry = bid
@@ -239,6 +294,7 @@ class Funding:
 
         # ---- LIVE ----
         lim_ids = []
+        self._mark_open(s, qty)          # до ордера: якщо застосунок впаде, після старту шорт буде закрито
         try:
             o = {"symbol": s, "side": "SELL", "positionSide": ps, "type": "MARKET", "quantity": fmt(qty)}
             r = api.req("POST", "/openApi/swap/v2/trade/order", o) or {}
@@ -273,7 +329,10 @@ class Funding:
                     px = self._market_close(api, s, ps, rest, qp)
                     fills.append((rest, px))
                     how = "market" if not any(q for q, _ in fills[:-1]) else "limits+market"
+                if self._pos_amt(api, s, ps) > 0: raise BingXError("позиція лишилась після закриття")
+            self._mark_open(s, None)
             self._finish(row, entry, qty, prices, src, how, fills, f)
+            self.tg(f"{s}: угоду закрито ({how}), нетто {row['net_pct']}%")
         except Exception as e:
             self.log(f"⚠️ {s}: помилка в угоді: {e} — скасовую ордери і закриваю по ринку")
             try:
@@ -281,10 +340,12 @@ class Funding:
                 rest = self._pos_amt(api, s, ps)
                 if rest > 0: self._market_close(api, s, ps, rest, qp)
                 if self._pos_amt(api, s, ps) > 0: raise BingXError("позиція лишилась")
-                self.log(f"{s}: аварійно закрито")
+                self._mark_open(s, None)
+                self.log(f"{s}: аварійно закрито"); self.tg(f"⚠️ {s}: помилка ({e}), аварійно закрито")
                 row.update(exit_how="emergency", note=str(e)[:200]); self._write_journal(row)
             except Exception as e2:
                 self.log(f"‼️‼️ FUNDING {s}: НЕ ЗАКРИТО, перевір вручну! ({e2})")
+                self.tg(f"‼️ {s}: НЕ ЗАКРИТО, перевір вручну! Бот повторюватиме закриття кожні 30 с. ({e2})")
                 row.update(exit_how="NOT_CLOSED", note=f"{e} / {e2}"[:200]); self._write_journal(row)
 
     def _pos_amt(self, api, s, ps):
@@ -347,6 +408,10 @@ class Funding:
                     f": {'СУХИЙ режим' if c['dry_run'] else 'РЕАЛЬНА торгівля'}, {c['notional_usdt']:g}$ x{c['leverage']}, "
                     f"поріг -{c['threshold_pct']}%, обсяг ≥{c['min_volume_usdt']:,.0f}$, вхід за {c['enter_sec']:g} с, "
                     f"вихід +{c['exit_sec']:g} с, макс {c['max_per_funding']} на нарахування" if on else ""))
+            if time.time() - self.last_recover >= 30:   # навіть коли FUNDING вимкнено
+                self.last_recover = time.time()
+                try: self.recover()
+                except Exception as e: self.log(f"добір незакритих: {e}")
             if not on:
                 time.sleep(2); continue
             try:
@@ -359,8 +424,8 @@ class Funding:
             time.sleep(1)
 
 
-def run_loop(data_dir, log, stopped):
-    Funding(data_dir, log).run(stopped)
+def run_loop(data_dir, log, stopped, tg=None):
+    Funding(data_dir, log, tg).run(stopped)
 
 
 def stats(data_dir):
