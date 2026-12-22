@@ -1,24 +1,26 @@
 """
-FUNDING — шорт перед сильно негативним фандингом на BingX (окремий модуль, свій потік).
+FUNDING — шорт перед негативним фандингом на BingX (окремий модуль, свій потік).
 
-Кожні 10 с: premiumIndex (усі пари) + ticker (24h quoteVolume). Кандидат: *-USDT (не NC*),
-lastFundingRate <= -поріг, quoteVolume >= мін. обсяг, до nextFundingTime 15..60 с. На одне нарахування —
-максимум N кандидатів із найсильнішим фандингом. Монету, де вже є позиція чи ордери, пропускаємо.
-За ENTER_SEC до нарахування — SELL MARKET на NOTIONAL USDT, одразу 3 BUY LIMIT reduce-only по 1/3
-(щільність у бідах або 1.2/1.3/1.4× фандингу). До нарахування + EXIT_SEC щосекунди перевіряємо позицію;
-не закрилась — скасувати ордери і закрити залишок по ринку. Помилка — аварійне закриття.
+Торгує в режимах AUTO і FUNDING (strategy.py). Перед кожною цілою годиною бере premiumIndex. Кандидат: *-USDT (не NC*),
+фандинг <= -THRESHOLD, нарахування раз на MIN_INTERVAL_H годин або рідше, медіанний оборот за 30 хв >= MIN_TURNOVER
+USDT/хв; максимум N найсильніших. Монету з позицією чи ордерами пропускаємо.
+За ENTER_SEC до нарахування — SELL MARKET на NOTIONAL USDT зі стопом на біржі, через EXIT_SEC після — закриття по ринку.
+Перед входом фандинг перевіряється ще раз. Помилка — аварійне закриття.
+Значення за замовчуванням — з тесту на 31 тис. нарахувань (12.2025–12.2026): зі стопом +0,35% на угоду без прослизання.
 Журнал: funding_journal.csv (+ копія в Download/ndscan). Конфіг: funding.json (пише застосунок), ключі — bingx_keys.json.
 Час — за сервером BingX (зсув годинника, синхронізація кожні 30 хв).
 """
 import csv, json, os, statistics, threading, time, traceback
 from datetime import datetime, timezone
-from decimal import ROUND_DOWN
 
+import strategy
 from bingx_trader import BingX, BingXError, _f, _round, _step
 
-DEFAULTS = dict(record=True, enabled=False, dry_run=True, notional_usdt=100.0, leverage=5, threshold_pct=0.9,
-                min_volume_usdt=1_000_000.0, enter_sec=5.0, exit_sec=60.0, max_per_funding=2)
-FEE_PCT = 0.07
+DEFAULTS = dict(record=True, dry_run=True, notional_usdt=100.0, leverage=5, threshold_pct=0.3, min_interval_h=4.0,
+                min_turnover=5000.0, stop_pct=5.0, enter_sec=300.0, exit_sec=180.0, max_per_funding=2)
+LATE_SEC = 30       # телефон проспав вхід більше ніж на стільки — угоду пропускаємо
+NOTE = "v2"         # позначка угод цієї стратегії в журналі (старі рядки — вхід за 5 с до нарахування)
+FEE_PCT = 0.10
 JOURNAL_HEAD = ["time_utc", "mode", "symbol", "interval_h", "funding_pct", "entry", "qty", "limits", "limit_src",
                 "exit_how", "exit_px", "gross_pct", "net_pct", "note"]
 
@@ -49,6 +51,7 @@ class Funding:
         self.active = set()
         self.cfg = dict(DEFAULTS)
         self._was_on = None
+        self.reported = 0      # нарахування, про яке вже є підсумок відбору в лозі
 
     # ---- утиліти ----
     @staticmethod
@@ -60,6 +63,9 @@ class Funding:
     def load_cfg(self):
         c = dict(DEFAULTS)
         c.update({k: v for k, v in self._load(self.cfg_path, {}).items() if k in DEFAULTS})
+        c["enter_sec"] = min(max(c["enter_sec"], 15), 3000)      # вікно відбору має вміщатись у годину
+        c["exit_sec"] = min(max(c["exit_sec"], 1), 3000)
+        c["stop_pct"] = min(max(c["stop_pct"], 1), 15)
         return c
 
     def now_ms(self): return int(time.time() * 1000) + self.offset
@@ -103,9 +109,9 @@ class Funding:
     # ---- пошук кандидатів ----
     def scan(self):
         cfg = self.cfg
+        lo, hi = cfg["enter_sec"] + 10, cfg["enter_sec"] + 60
+        if not lo <= 3600 - self.now_ms() / 1000 % 3600 <= hi: return      # нарахування — лише на цілих годинах
         prem = self.public.req("GET", "/openApi/swap/v2/quote/premiumIndex", auth=False) or []
-        tick = self.public.req("GET", "/openApi/swap/v2/quote/ticker", auth=False) or []
-        vol = {t.get("symbol"): _f(t.get("quoteVolume")) for t in (tick if isinstance(tick, list) else [tick])}
         now = self.now_ms()
         thr = cfg["threshold_pct"] / 100
         cands = []
@@ -113,23 +119,38 @@ class Funding:
             s = p.get("symbol", "")
             if not s.endswith("-USDT") or s.startswith("NC"): continue
             rate, nft = _f(p.get("lastFundingRate")), int(_f(p.get("nextFundingTime")))
-            if rate > -thr or vol.get(s, 0) < cfg["min_volume_usdt"]: continue
-            left = (nft - now) / 1000
-            if 15 <= left <= 60:
-                cands.append((rate, s, nft, vol.get(s, 0)))
+            if rate <= -thr and lo <= (nft - now) / 1000 <= hi:
+                cands.append((rate, s, nft, _f(p.get("fundingIntervalHours"))))
         for nft in [k for k in self.planned if k < now - 3600_000]: del self.planned[nft]
-        cands.sort()
-        for rate, s, nft, v in cands:
+        slow = sorted(c for c in cands if c[3] >= cfg["min_interval_h"])
+        hour = int(now // 3600_000)
+        if hour != self.reported:
+            self.reported = hour
+            self.log(f"відбір: фандинг ≤ -{cfg['threshold_pct']:g}% у {len(cands)} монет, з них нарахування раз на "
+                     f"{cfg['min_interval_h']:g}+ год — {len(slow)}")
+        for rate, s, nft, ih in slow[:10]:
             got = self.planned.setdefault(nft, set())
-            if s in got or s in self.active: continue
             if len(got) >= int(cfg["max_per_funding"]): break
+            if s in got or s in self.active: continue
+            turn = self._turnover(s)
+            if turn < cfg["min_turnover"]:
+                self.log(f"{s}: фандинг {rate * 100:.3f}%, але оборот {turn:,.0f}$/хв — замало, пропуск"); continue
             if not cfg["dry_run"]: BUSY.add(s)      # спершу бронюємо, потім перевіряємо — щоб не зіткнутись з ndscan
             if not self._free(s):
                 BUSY.discard(s); continue
             got.add(s)
             self.active.add(s)
-            self.log(f"кандидат {s}: фандинг {rate * 100:.3f}%, обсяг 24h {v / 1e6:.1f}M, до нарахування {(nft - now) / 1000:.0f} с")
-            threading.Thread(target=self._trade_safe, args=(s, rate, nft, dict(cfg)), daemon=True, name=f"fund-{s}").start()
+            self.log(f"кандидат {s}: фандинг {rate * 100:.3f}% раз на {ih:g} год, оборот {turn:,.0f}$/хв, до нарахування {(nft - now) / 1000:.0f} с")
+            threading.Thread(target=self._trade_safe, args=(s, rate, nft, ih, dict(cfg)), daemon=True, name=f"fund-{s}").start()
+
+    def _turnover(self, s):
+        """Медіанний оборот за хвилину (USDT) за останні 30 закритих хвилин."""
+        try:
+            d = self.public.req("GET", "/openApi/swap/v3/quote/klines", {"symbol": s, "interval": "1m", "limit": 31}, auth=False) or []
+            ks = sorted(d, key=lambda k: int(k["time"]))[:-1]
+            return statistics.median(_f(k["volume"]) * _f(k["close"]) for k in ks) if ks else 0.0
+        except BingXError as e:
+            self.log(f"{s}: оборот: {e}"); return 0.0
 
     def _free(self, s):
         """Немає позиції/ордерів на монеті (зокрема від ndscan)."""
@@ -148,8 +169,8 @@ class Funding:
             self.log(f"{s}: перевірка позицій: {e} — пропуск"); return False
 
     # ---- угода ----
-    def _trade_safe(self, s, rate, nft, cfg):
-        try: self._trade(s, rate, nft, cfg)
+    def _trade_safe(self, s, rate, nft, ih, cfg):
+        try: self._trade(s, rate, nft, ih, cfg)
         except Exception:
             self.log(f"{s}: збій потоку угоди: " + traceback.format_exc().strip().splitlines()[-1])
         finally:
@@ -179,11 +200,10 @@ class Funding:
                 ps = self._side(api)
                 rest = min(self._pos_amt(api, s, ps), qty)
                 if rest > 0:
-                    self._cancel(api, s)
                     c = self._contracts().get(s) or {}
                     self._market_close(api, s, ps, rest, max(0, int(c.get("quantityPrecision", 0))))
                     if self._pos_amt(api, s, ps) > 0: raise BingXError("позиція лишилась")
-                    self.log(f"{s}: незакритий шорт {rest:g} закрито по ринку"); self.tg(f"{s}: незакритий шорт закрито по ринку")
+                    self.log(f"{s}: незакритий шорт {rest:g} закрито по ринку"); self._cancel(api, s); self.tg(f"{s}: незакритий шорт закрито по ринку")
                 self._mark_open(s, None)
             except Exception as e:
                 self.log(f"‼️ {s}: не вдалося дозакрити ({e}) — повторю через 30 с")
@@ -202,32 +222,13 @@ class Funding:
             if d <= 0: return
             time.sleep(min(d, 0.5) if d > 0.05 else d)
 
-    def _interval_h(self, s, nft):
-        try:
-            h = self.public.req("GET", "/openApi/swap/v2/quote/fundingRate", {"symbol": s, "limit": 3}, auth=False) or []
-            ts = sorted(int(_f(x.get("fundingTime"))) for x in h)
-            if len(ts) >= 2: return round((ts[-1] - ts[-2]) / 3600_000, 2)
-        except Exception: pass
-        return ""
+    def _book(self, s):
+        b = self.public.req("GET", "/openApi/swap/v2/quote/bookTicker", {"symbol": s}, auth=False) or {}
+        b = b.get("book_ticker", b)
+        return _f(b.get("bidPrice", b.get("bid_price"))), _f(b.get("askPrice", b.get("ask_price")))
 
-    def _limits(self, s, entry, f, tick):
-        """Ціни трьох BUY LIMIT: щільність у бідах у зоні або 1.2/1.3/1.4× фандингу."""
-        near, far = entry * (1 - f - 0.0025), entry * (1 - 2.2 * f)
-        try:
-            d = self.public.req("GET", "/openApi/swap/v2/quote/depth", {"symbol": s, "limit": 100}, auth=False) or {}
-            bids = sorted(((_f(p), _f(q)) for p, q in (d.get("bids") or [])), reverse=True)
-            usd = [p * q for p, q in bids]
-            med = statistics.median(usd) if usd else 0
-            for (p, q), u in zip(bids, usd):
-                if far <= p <= near and med > 0 and u >= 3 * med:
-                    return [_round(p * k, tick) for k in (1.0015, 1.0010, 1.0005)], f"щільність {p} ({u:,.0f}$ ≥3×мед {med:,.0f}$)"
-        except Exception as e:
-            self.log(f"{s}: стакан: {e}")
-        return [_round(entry * (1 - k * f), tick) for k in (1.2, 1.3, 1.4)], "fallback 1.2/1.3/1.4×фандингу"
-
-    def _trade(self, s, rate, nft, cfg):
+    def _trade(self, s, rate, nft, ih, cfg):
         dry = bool(cfg["dry_run"])
-        mode = "DRY" if dry else "LIVE"
         api = self._api()
         if not dry and not api:
             self.log(f"{s}: немає ключів BingX — пропуск"); return
@@ -235,118 +236,111 @@ class Funding:
         if not c: self.log(f"{s}: немає контракту — пропуск"); return
         lot, tick = _step(c.get("quantityPrecision", 0)), _step(c.get("pricePrecision", 4))
         qp = max(0, int(c.get("quantityPrecision", 0)))
-        f = abs(rate)
-        interval = self._interval_h(s, nft)
+        fmt = lambda q: f"{q:.{qp}f}"
+        ps = "SHORT"
         if not dry:
             ps = self._side(api)
             try: api.req("POST", "/openApi/swap/v2/trade/marginType", {"symbol": s, "marginType": "ISOLATED"})
             except BingXError as e: self.log(f"{s}: ізольовану маржу не встановлено ({e}) — продовжую")
             try: api.req("POST", "/openApi/swap/v2/trade/leverage", {"symbol": s, "side": ps, "leverage": int(cfg["leverage"])})
             except BingXError as e: self.log(f"{s}: плече не встановлено ({e}) — продовжую")
-        else:
-            ps = "SHORT"
 
-        if not dry:      # ndscan міг встигнути зайти між скануванням і бронюванням
-            self._wait_until(nft - (cfg["enter_sec"] + 3) * 1000)
-            if not self._free(s): return
-        self._wait_until(nft - cfg["enter_sec"] * 1000)
-        row = dict(time_utc=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"), mode=mode, symbol=s,
-                   interval_h=interval, funding_pct=round(rate * 100, 4))
-        bt = self.public.req("GET", "/openApi/swap/v2/quote/bookTicker", {"symbol": s}, auth=False) or {}
-        bt = bt.get("book_ticker", bt)
-        bid = _f(bt.get("bidPrice", bt.get("bid_price")))
+        t_in, end = nft - cfg["enter_sec"] * 1000, nft + cfg["exit_sec"] * 1000
+        self._wait_until(t_in - 3000)
+        if not dry and not self._free(s): return      # ndscan або користувач могли встигнути зайти
+        p = self.public.req("GET", "/openApi/swap/v2/quote/premiumIndex", {"symbol": s}, auth=False) or {}
+        if isinstance(p, list): p = p[0] if p else {}
+        rate = _f(p.get("lastFundingRate"))
+        if rate > -cfg["threshold_pct"] / 100 or int(_f(p.get("nextFundingTime"))) != nft:
+            self.log(f"{s}: фандинг уже {rate * 100:.3f}% — пропуск"); return
+        self._wait_until(t_in)
+        if self.now_ms() - t_in > LATE_SEC * 1000: self.log(f"{s}: запізнився зі входом — пропуск"); return
+        if strategy.mode(self.dir) == "NDSCAN": self.log(f"{s}: режим змінено на NDSCAN — пропуск"); return
+        if not dry and self.load_cfg()["dry_run"]: self.log(f"{s}: реальні угоди вимкнено — пропуск"); return
+        bid, _ = self._book(s)
         if bid <= 0: self.log(f"{s}: немає ціни — пропуск"); return
         qty = _round(cfg["notional_usdt"] / bid, lot)
-        if qty <= 0 or qty < _f(c.get("tradeMinQuantity")):
-            self.log(f"{s}: {cfg['notional_usdt']}$ менше мін. лоту — пропуск"); return
-        fmt = lambda q: f"{q:.{qp}f}"
-        parts = [_round(qty / 3, lot), _round(qty / 3, lot)]
-        parts.append(_round(qty - parts[0] - parts[1], lot))
-        if parts[0] < _f(c.get("tradeMinQuantity")) or parts[0] * bid * 0.95 < _f(c.get("tradeMinUSDT")):
-            parts = [0.0, 0.0, qty]      # третина менша за мін. лот — один ліміт на весь обсяг
+        if qty <= 0 or qty < _f(c.get("tradeMinQuantity")) or qty * bid < _f(c.get("tradeMinUSDT")):
+            self.log(f"{s}: {cfg['notional_usdt']:g}$ менше мін. лоту — пропуск"); return
+        stop = _round(bid * (1 + cfg["stop_pct"] / 100), tick)
+        row = dict(time_utc=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"), mode="DRY" if dry else "LIVE", symbol=s,
+                   interval_h=ih, funding_pct=round(rate * 100, 4), qty=qty, limits=stop, limit_src="стоп", note=NOTE)
+        plan = f"{s} {fmt(qty)} @~{bid} (~{qty * bid:.0f}$, фандинг {rate * 100:.3f}%), стоп {stop}, вихід через {cfg['exit_sec']:g} с після нарахування"
 
         if dry:
-            entry = bid
-            prices, src = self._limits(s, entry, f, tick)
-            self.log(f"[DRY] SELL MARKET {s} {fmt(qty)} @~{entry} (фандинг {rate * 100:.3f}%), "
-                     f"BUY LIMIT {prices} по {[fmt(x) for x in parts]} — {src}")
-            filled = [False] * 3
-            end = nft + cfg["exit_sec"] * 1000
-            while self.now_ms() < end and not all(filled):
-                time.sleep(1)
-                try:
-                    b2 = self.public.req("GET", "/openApi/swap/v2/quote/bookTicker", {"symbol": s}, auth=False) or {}
-                    b2 = b2.get("book_ticker", b2)
-                    ask = _f(b2.get("askPrice", b2.get("ask_price")))
-                    for i, pr in enumerate(prices):
-                        if ask and ask <= pr: filled[i] = True
-                except Exception: pass
-            fills = [(parts[i], prices[i]) for i in range(3) if filled[i]]
-            how = "limits"
-            if not all(filled):
-                b2 = self.public.req("GET", "/openApi/swap/v2/quote/bookTicker", {"symbol": s}, auth=False) or {}
-                b2 = b2.get("book_ticker", b2)
-                rest = sum(parts[i] for i in range(3) if not filled[i])
-                fills.append((rest, _f(b2.get("askPrice", b2.get("ask_price")))))
-                how = "market" if not any(filled) else "limits+market"
-            self._finish(row, entry, qty, prices, src, how, fills, f)
+            self.log("[DRY] ШОРТ " + plan)
+            how, px, t_out = "market", 0.0, end
+            while self.now_ms() < end:
+                time.sleep(min(2, max(0.05, (end - self.now_ms()) / 1000)))
+                try: _, ask = self._book(s)
+                except BingXError: continue
+                if ask >= stop: how, px, t_out = "stop", ask, self.now_ms(); break
+            if how == "market": _, px = self._book(s)
+            self._finish(row, bid, how, px, abs(rate) if t_out >= nft else 0.0)
             return
 
         # ---- LIVE ----
-        lim_ids = []
         self._mark_open(s, qty)          # до ордера: якщо застосунок впаде, після старту шорт буде закрито
         try:
-            o = {"symbol": s, "side": "SELL", "positionSide": ps, "type": "MARKET", "quantity": fmt(qty)}
-            r = api.req("POST", "/openApi/swap/v2/trade/order", o) or {}
+            t0 = self.now_ms()
+            r = api.req("POST", "/openApi/swap/v2/trade/order", {
+                "symbol": s, "side": "SELL", "positionSide": ps, "type": "MARKET", "quantity": fmt(qty),
+                "stopLoss": json.dumps({"type": "STOP_MARKET", "stopPrice": stop, "price": stop, "workingType": "MARK_PRICE"},
+                                       separators=(",", ":"))}) or {}
             r = r.get("order", r)
-            entry = _f(r.get("avgPrice")) or bid
-            if not _f(r.get("avgPrice")):
-                for p in api.req("GET", "/openApi/swap/v2/user/positions", {"symbol": s}) or []:
-                    if _f(p.get("positionAmt")) != 0 and _f(p.get("avgPrice")): entry = _f(p.get("avgPrice"))
-            prices, src = self._limits(s, entry, f, tick)
-            self.log(f"✅ SELL MARKET {s} {fmt(qty)} @~{entry} (фандинг {rate * 100:.3f}%) | ліміти {prices} — {src}")
-            for q, pr in zip(parts, prices):
-                if q <= 0: continue
-                lo = {"symbol": s, "side": "BUY", "positionSide": ps, "type": "LIMIT", "quantity": fmt(q), "price": pr}
-                if ps == "BOTH": lo["reduceOnly"] = "true"
-                lr = api.req("POST", "/openApi/swap/v2/trade/order", lo) or {}
-                lr = lr.get("order", lr)
-                lim_ids.append(str(lr.get("orderId") or lr.get("orderID") or ""))
-
-            end = nft + cfg["exit_sec"] * 1000
-            closed = False
+            entry = _f(r.get("avgPrice"))
+            if not entry:
+                time.sleep(0.5)
+                got = self._order_fills(api, s, [str(r.get("orderId") or r.get("orderID") or "")])
+                entry = got[0][1] if got else bid
+            self.log("✅ ШОРТ " + plan + f", ціна входу {entry}"); self.tg(f"шорт {plan}")
+            how, px, t_out, seen = "market", 0.0, end, False
             while self.now_ms() < end:
-                time.sleep(1)
-                try:
-                    if self._pos_amt(api, s, ps) == 0: closed = True; break
-                except BingXError: pass
-            fills = self._order_fills(api, s, lim_ids)
-            how = "limits"
-            if not closed:
-                self._cancel(api, s)
-                rest = self._pos_amt(api, s, ps)
-                if rest > 0:
-                    px = self._market_close(api, s, ps, rest, qp)
-                    fills.append((rest, px))
-                    how = "market" if not any(q for q, _ in fills[:-1]) else "limits+market"
-                if self._pos_amt(api, s, ps) > 0: raise BingXError("позиція лишилась після закриття")
+                time.sleep(min(2, max(0.05, (end - self.now_ms()) / 1000)))
+                try: amt = self._pos_amt(api, s, ps)
+                except BingXError: continue
+                if amt > 0: seen = True
+                elif seen or self.now_ms() - t0 > 20_000:      # спрацював стоп або закрито вручну
+                    how, t_out = "stop", self.now_ms(); break
+            if how == "stop":
+                px = self._realized_exit(api, s, entry, qty, t0)
+            else:
+                rest = min(self._pos_amt(api, s, ps), qty)
+                if rest > 0: px = self._market_close(api, s, ps, rest, qp)
+                else: how, px = "stop", self._realized_exit(api, s, entry, qty, t0)
+                if self._pos_amt(api, s, ps) > 0:
+                    time.sleep(1)
+                    if self._pos_amt(api, s, ps) > 0: raise BingXError("позиція лишилась після закриття")
             self._mark_open(s, None)
-            self._finish(row, entry, qty, prices, src, how, fills, f)
-            self.tg(f"{s}: угоду закрито ({how}), нетто {row['net_pct']}%")
+            self._cancel(api, s)         # стоп уже не потрібен; скасовуємо після закриття, щоб не лишитись без захисту
+            self._finish(row, entry, how, px, abs(rate) if t_out >= nft else 0.0)
+            self.tg(f"{s}: закрито ({'стоп або вручну' if how == 'stop' else 'за часом'}), нетто {row['net_pct']}%")
         except Exception as e:
-            self.log(f"⚠️ {s}: помилка в угоді: {e} — скасовую ордери і закриваю по ринку")
+            self.log(f"⚠️ {s}: помилка в угоді: {e} — закриваю по ринку")
             try:
-                self._cancel(api, s)
-                rest = self._pos_amt(api, s, ps)
+                rest = min(self._pos_amt(api, s, ps), qty)
                 if rest > 0: self._market_close(api, s, ps, rest, qp)
-                if self._pos_amt(api, s, ps) > 0: raise BingXError("позиція лишилась")
+                if self._pos_amt(api, s, ps) > 0:
+                    time.sleep(1)
+                    if self._pos_amt(api, s, ps) > 0: raise BingXError("позиція лишилась")
                 self._mark_open(s, None)
-                self.log(f"{s}: аварійно закрито"); self.tg(f"⚠️ {s}: помилка ({e}), аварійно закрито")
-                row.update(exit_how="emergency", note=str(e)[:200]); self._write_journal(row)
+                self._cancel(api, s)
+                self.log(f"{s}: аварійно закрито"); self.tg(f"⚠️ {s}: помилка ({e}), позиції немає")
+                row.update(exit_how="emergency", note=f"{NOTE} {e}"[:200]); self._write_journal(row)
             except Exception as e2:
                 self.log(f"‼️‼️ FUNDING {s}: НЕ ЗАКРИТО, перевір вручну! ({e2})")
                 self.tg(f"‼️ {s}: НЕ ЗАКРИТО, перевір вручну! Бот повторюватиме закриття кожні 30 с. ({e2})")
-                row.update(exit_how="NOT_CLOSED", note=f"{e} / {e2}"[:200]); self._write_journal(row)
+                row.update(exit_how="NOT_CLOSED", note=f"{NOTE} {e} / {e2}"[:200]); self._write_journal(row)
+
+    def _realized_exit(self, api, s, entry, qty, t0):
+        """Середня ціна виходу з реалізованого PnL, коли позицію закрив стоп. 0 — невідомо."""
+        time.sleep(1)
+        try:
+            inc = api.req("GET", "/openApi/swap/v2/user/income", {
+                "symbol": s, "incomeType": "REALIZED_PNL", "startTime": int(t0) - 1000, "limit": 100}) or []
+            return entry - sum(_f(x.get("income")) for x in inc) / qty if inc else 0.0
+        except BingXError as e:
+            self.log(f"{s}: історія PnL: {e}"); return 0.0
 
     def _pos_amt(self, api, s, ps):
         tot = 0.0
@@ -385,14 +379,11 @@ class Funding:
             except BingXError: pass
         return out
 
-    def _finish(self, row, entry, qty, prices, src, how, fills, f):
-        fq = sum(q for q, _ in fills)
-        exit_px = sum(q * p for q, p in fills) / fq if fq and all(p > 0 for _, p in fills) else 0
-        gross = (entry - exit_px) / entry * 100 if exit_px else ""
+    def _finish(self, row, entry, how, px, f):
+        gross = round((entry - px) / entry * 100, 4) if px > 0 else ""
         net = round(gross - f * 100 - FEE_PCT, 4) if gross != "" else ""
-        row.update(entry=entry, qty=qty, limits=" ".join(str(x) for x in prices), limit_src=src, exit_how=how,
-                   exit_px=round(exit_px, 10) if exit_px else "", gross_pct=round(gross, 4) if gross != "" else "", net_pct=net)
-        self.log(f"💰 {row['symbol']} закрито ({how}) @ {row['exit_px']}: gross {row['gross_pct']}%, нетто {net}%")
+        row.update(entry=entry, exit_how=how, exit_px=round(px, 10) if px > 0 else "", gross_pct=gross, net_pct=net)
+        self.log(f"💰 {row['symbol']} закрито ({how}) @ {row['exit_px']}: рух {gross}%, нетто {net}%")
         self._write_journal(row)
 
     # ---- цикл ----
@@ -400,14 +391,16 @@ class Funding:
         last_scan = 0.0
         while not stopped():
             self.cfg = self.load_cfg()
-            on = bool(self.cfg["enabled"])
-            if on != self._was_on:
-                self._was_on = on
-                c = self.cfg
-                self.log(("УВІМКНЕНО" if on else "вимкнено") + (
-                    f": {'СУХИЙ режим' if c['dry_run'] else 'РЕАЛЬНА торгівля'}, {c['notional_usdt']:g}$ x{c['leverage']}, "
-                    f"поріг -{c['threshold_pct']}%, обсяг ≥{c['min_volume_usdt']:,.0f}$, вхід за {c['enter_sec']:g} с, "
-                    f"вихід +{c['exit_sec']:g} с, макс {c['max_per_funding']} на нарахування" if on else ""))
+            c, m = self.cfg, strategy.mode(self.dir)
+            on = m != "NDSCAN"
+            state = (m, tuple(sorted(c.items())))
+            if state != self._was_on:
+                self._was_on = state
+                self.log(f"режим {m}: " + (
+                    f"{'СУХИЙ (без реальних ордерів)' if c['dry_run'] else 'РЕАЛЬНА торгівля'}, {c['notional_usdt']:g}$ x{c['leverage']}, "
+                    f"фандинг ≤ -{c['threshold_pct']:g}% раз на {c['min_interval_h']:g}+ год, оборот ≥{c['min_turnover']:,.0f}$/хв, "
+                    f"вхід за {c['enter_sec']:g} с, вихід +{c['exit_sec']:g} с, стоп {c['stop_pct']:g}%, "
+                    f"макс {c['max_per_funding']} на нарахування" if on else "FUNDING не торгує"))
             if time.time() - self.last_recover >= 30:   # навіть коли FUNDING вимкнено
                 self.last_recover = time.time()
                 try: self.recover()
@@ -442,7 +435,7 @@ def stats(data_dir):
     for mode in ("LIVE", "DRY"):
         nets = []
         for r in rows:
-            if r.get("mode") != mode: continue
+            if r.get("mode") != mode or not str(r.get("note", "")).startswith(NOTE): continue
             try: nets.append(float(r["net_pct"]))
             except (TypeError, ValueError): pass
         if not nets: continue

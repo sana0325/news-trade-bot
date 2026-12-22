@@ -275,6 +275,19 @@ class Trader:
         if sym in self.pending: self.log(f"{tag}: вже чекаю патерн по цій монеті — пропуск"); return
 
         if _funding_busy(sym): self.log(f"{tag}: по цій монеті зараз угода FUNDING — пропуск"); return
+        import strategy
+        m = strategy.mode(self.data_dir)
+        if m == "FUNDING": self.log(f"{tag}: режим FUNDING — нові входи ndscan вимкнено, пропуск"); return
+        if m == "AUTO":      # тут вирішує рух монети; розворотний патерн йому суперечить, тож лише записується
+            try: ok, why = strategy.trend(self.api, sym, dirn)
+            except Exception as e: self.log(f"{tag}: АВТО: свічки: {e} — пропуск"); return
+            if not ok:
+                self.log(f"{tag}: АВТО: {why} — пропуск")
+                self._csv(event="SKIP_NOTREND", time_utc=self._now(), symbol=symbol, type=typ, dir=dirn, how=why, signal_id=sid)
+                return
+            self.log(f"📈 {tag}: АВТО: {why} — входжу")
+            with self.lock: self._open(typ, symbol, dirn, sid, c, tag, ev_key, f"{why}; {self._pattern_note(sym, dirn)}")
+            return
         if not self.pat_on:
             with self.lock: self._open(typ, symbol, dirn, sid, c, tag, ev_key, self._pattern_note(sym, dirn))
             return

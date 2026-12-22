@@ -96,20 +96,28 @@ object Settings {
             .put("nfp_dates", dates).toString(1))
     }
 
-    /** funding.json — модуль FUNDING (перечитується щосекунди, без перезапуску бота). */
+    /** Перемикач стратегій: AUTO / NDSCAN / FUNDING (strategy.json, діє одразу). */
+    fun mode(ctx: Context): String = secure(ctx).getString("strat_mode", "AUTO") ?: "AUTO"
+    fun setMode(ctx: Context, m: String) { secure(ctx).edit().putString("strat_mode", m).commit(); writeFunding(ctx) }
+    fun fundingDry(ctx: Context): Boolean = secure(ctx).getBoolean("fd_dry_run", true)
+    fun setFundingDry(ctx: Context, v: Boolean) { secure(ctx).edit().putBoolean("fd_dry_run", v).commit(); writeFunding(ctx) }
+
+    /** strategy.json і funding.json — модуль FUNDING (перечитується щосекунди, без перезапуску бота). */
     fun writeFunding(ctx: Context) {
         val p = secure(ctx)
         fun num(k: String, d: Double) = p.getString(k, null)?.trim()?.replace(" ", "")?.toDoubleOrNull() ?: d
+        File(ctx.filesDir, "strategy.json").writeText(JSONObject().put("mode", mode(ctx)).toString())
         File(ctx.filesDir, "funding.json").writeText(JSONObject()
             .put("record", p.getBoolean("fd_record", true))
-            .put("enabled", p.getBoolean("fd_on", false))
             .put("dry_run", p.getBoolean("fd_dry_run", true))
             .put("notional_usdt", num("fd_notional", 100.0))
             .put("leverage", num("fd_leverage", 5.0).toInt())
-            .put("threshold_pct", num("fd_threshold", 0.9))
-            .put("min_volume_usdt", num("fd_min_vol", 1_000_000.0))
-            .put("enter_sec", num("fd_enter_sec", 5.0))
-            .put("exit_sec", num("fd_exit_sec", 60.0))
+            .put("threshold_pct", num("fd2_threshold", 0.3))
+            .put("min_interval_h", num("fd2_interval", 4.0))
+            .put("min_turnover", num("fd2_turnover", 5000.0))
+            .put("stop_pct", num("fd2_stop", 5.0))
+            .put("enter_sec", num("fd2_enter_sec", 300.0))
+            .put("exit_sec", num("fd2_exit_sec", 180.0))
             .put("max_per_funding", num("fd_max_n", 2.0).toInt())
             .toString(1))
     }

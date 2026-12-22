@@ -128,6 +128,8 @@ fun HomeScreen() {
             colors = ButtonDefaults.buttonColors(containerColor = if (enabled) Red else Green),
         ) { Text(if (enabled) "СТОП" else "СТАРТ", fontSize = 32.sp, fontWeight = FontWeight.Bold) }
 
+        ModeCard()
+
         val color = when (s.state) { "running" -> Green; "stopped" -> Color.Gray; else -> Amber }
         Card { Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text(stateLabel(s.state).replaceFirstChar { it.uppercase() }, color = color, fontSize = 22.sp, fontWeight = FontWeight.Bold)
@@ -147,6 +149,43 @@ fun HomeScreen() {
                 color = Amber, fontSize = 13.sp, modifier = Modifier.padding(top = 6.dp))
         } }
     }
+}
+
+/** Перемикач стратегій: зберігається і діє одразу, без перезапуску бота. */
+@Composable
+private fun ModeCard() {
+    val ctx = LocalContext.current
+    var mode by remember { mutableStateOf(Settings.mode(ctx)) }
+    var dry by remember { mutableStateOf(Settings.fundingDry(ctx)) }
+    var confirm by remember { mutableStateOf(false) }
+    Card { Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("Стратегія", fontSize = 18.sp, fontWeight = FontWeight.Bold)
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            for ((m, label) in listOf("AUTO" to "Авто", "NDSCAN" to "ndscan", "FUNDING" to "Funding")) {
+                val on = mode == m
+                Button(onClick = { Settings.setMode(ctx, m); mode = m }, modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(4.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = if (on) Green else Color(0xFF30363D), contentColor = if (on) Color.Black else Color.White),
+                ) { Text(label, fontSize = 14.sp, maxLines = 1) }
+            }
+        }
+        Text(when (mode) {
+            "AUTO" -> "ndscan входить, лише коли монета вже йде в бік сигналу; у консолідації чекає. Funding торгує перед нарахуваннями."
+            "FUNDING" -> "Лише шорт перед негативним фандингом. Нових угод ndscan немає, відкриті супроводжуються."
+            else -> "Лише ndscan, як раніше. Funding не торгує."
+        }, color = Color(0xFF9AA4B2), fontSize = 13.sp)
+        if (mode != "NDSCAN") Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text(if (dry) "Funding: без реальних угод" else "⚠️ Funding: реальні угоди", Modifier.weight(1f), color = if (dry) Amber else Red)
+            Switch(checked = !dry, onCheckedChange = { if (it) confirm = true else { Settings.setFundingDry(ctx, true); dry = true } })
+        }
+    } }
+    if (confirm) AlertDialog(
+        onDismissRequest = { confirm = false },
+        title = { Text("Funding на реальні гроші?") },
+        text = { Text("Бот сам відкриватиме шорти перед нарахуванням фандингу на рахунку з ключами BingX. Розмір угоди — у налаштуваннях.") },
+        confirmButton = { TextButton(onClick = { Settings.setFundingDry(ctx, false); dry = false; confirm = false }) { Text("Так, реальні угоди", color = Red) } },
+        dismissButton = { TextButton(onClick = { confirm = false }) { Text("Скасувати") } },
+    )
 }
 
 @Composable
@@ -365,7 +404,7 @@ fun SettingsScreen() {
         Field("bx_lever", "Плече", "3", number = true)
         Field("bx_max_pos", "Макс. одночасних позицій", "3", number = true)
         Field("bx_max_spread", "Макс. спред, %", "1.0", number = true)
-        ToggleRow("bx_pattern", "Вхід лише зі свічковим патерном", true)
+        ToggleRow("bx_pattern", "Вхід лише зі свічковим патерном (тільки в режимі ndscan)", true)
         Text("Вимкнено — бот входить за кожним сигналом, а патерн лише записує в trades.csv.",
             color = Color.Gray, fontSize = 12.sp)
         Text("Які сигнали торгувати:")
@@ -395,14 +434,15 @@ fun SettingsScreen() {
 
         Section("FUNDING (шорт перед негативним фандингом)")
         ToggleRow("fd_record", "Запис цін біля нарахування (без угод)", true)
-        ToggleRow("fd_on", "FUNDING увімкнено (торгівля)", false)
-        ToggleRow("fd_dry_run", "Сухий режим (без реальних ордерів)", true)
-        Field("fd_notional", "NOTIONAL, USDT", "100", number = true)
+        Text("Коли FUNDING торгує і чи на реальні гроші — перемикач на головному екрані.", color = Color.Gray, fontSize = 12.sp)
+        Field("fd_notional", "Розмір угоди, USDT (з плечем)", "100", number = true)
         Field("fd_leverage", "Плече", "5", number = true)
-        Field("fd_threshold", "Поріг фандингу, % (0.9 = -0.9% і нижче)", "0.9", number = true)
-        Field("fd_min_vol", "Мін. 24h обсяг, USDT", "1000000", number = true)
-        Field("fd_enter_sec", "ENTER_SEC (вхід за N с до нарахування)", "5", number = true)
-        Field("fd_exit_sec", "EXIT_SEC (вихід через N с після)", "60", number = true)
+        Field("fd2_threshold", "Поріг фандингу, % (0.3 = -0.3% і нижче)", "0.3", number = true)
+        Field("fd2_interval", "Нарахування не частіше ніж раз на, год", "4", number = true)
+        Field("fd2_turnover", "Мін. оборот, USDT за хвилину", "5000", number = true)
+        Field("fd2_enter_sec", "Вхід за N секунд до нарахування", "300", number = true)
+        Field("fd2_exit_sec", "Вихід через N секунд після", "180", number = true)
+        Field("fd2_stop", "Захисний стоп, %", "5", number = true)
         Field("fd_max_n", "Макс. угод на нарахування", "2", number = true)
         var fdStats by remember { mutableStateOf("") }
         OutlinedButton(onClick = {
