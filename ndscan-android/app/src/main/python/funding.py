@@ -16,7 +16,7 @@ from decimal import ROUND_DOWN
 
 from bingx_trader import BingX, BingXError, _f, _round, _step
 
-DEFAULTS = dict(enabled=False, dry_run=True, notional_usdt=100.0, leverage=5, threshold_pct=0.9,
+DEFAULTS = dict(record=True, enabled=False, dry_run=True, notional_usdt=100.0, leverage=5, threshold_pct=0.9,
                 min_volume_usdt=1_000_000.0, enter_sec=5.0, exit_sec=60.0, max_per_funding=2)
 FEE_PCT = 0.07
 JOURNAL_HEAD = ["time_utc", "mode", "symbol", "interval_h", "funding_pct", "entry", "qty", "limits", "limit_src",
@@ -425,7 +425,11 @@ class Funding:
 
 
 def run_loop(data_dir, log, stopped, tg=None):
-    Funding(data_dir, log, tg).run(stopped)
+    f = Funding(data_dir, log, tg)
+    import funding_rec      # запис цін працює окремо від торгівлі, навіть коли FUNDING вимкнено
+    threading.Thread(target=funding_rec.run_loop, args=(data_dir, log, stopped, lambda: bool(f.load_cfg()["record"])),
+                     daemon=True, name="funding-rec").start()
+    f.run(stopped)
 
 
 def stats(data_dir):

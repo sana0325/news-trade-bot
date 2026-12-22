@@ -105,7 +105,8 @@ def _funding(data_dir, sink):
 def funding_stats(data_dir):
     try:
         import funding
-        return funding.stats(data_dir)
+        import funding_rec
+        return funding.stats(data_dir) + "\n\n" + funding_rec.stats(data_dir)
     except Exception:
         return traceback.format_exc()
 

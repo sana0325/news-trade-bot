@@ -191,8 +191,8 @@ fun LogScreen() {
 }
 
 private fun shareLog(ctx: android.content.Context) {
-    // Постійні файли з Download/ndscan: trades.csv і ndscan_log.txt
-    val uris = ArrayList(listOf("trades.csv", PublicStore.LOG).mapNotNull { PublicStore.uriFor(it) })
+    // Постійні файли з Download/ndscan: журнали CSV і ndscan_log.txt
+    val uris = ArrayList(listOf("trades.csv", "funding_ticks.csv", "funding_journal.csv", PublicStore.LOG).mapNotNull { PublicStore.uriFor(it) })
     if (uris.isNotEmpty()) {
         ctx.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND_MULTIPLE).apply {
             type = "text/*"; putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris); addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -394,7 +394,8 @@ fun SettingsScreen() {
         }, modifier = Modifier.fillMaxWidth()) { Text("Тест NFP (dry-run, реліз через 60 с)") }
 
         Section("FUNDING (шорт перед негативним фандингом)")
-        ToggleRow("fd_on", "FUNDING увімкнено", false)
+        ToggleRow("fd_record", "Запис цін біля нарахування (без угод)", true)
+        ToggleRow("fd_on", "FUNDING увімкнено (торгівля)", false)
         ToggleRow("fd_dry_run", "Сухий режим (без реальних ордерів)", true)
         Field("fd_notional", "NOTIONAL, USDT", "100", number = true)
         Field("fd_leverage", "Плече", "5", number = true)

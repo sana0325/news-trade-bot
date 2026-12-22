@@ -101,6 +101,7 @@ object Settings {
         val p = secure(ctx)
         fun num(k: String, d: Double) = p.getString(k, null)?.trim()?.replace(" ", "")?.toDoubleOrNull() ?: d
         File(ctx.filesDir, "funding.json").writeText(JSONObject()
+            .put("record", p.getBoolean("fd_record", true))
             .put("enabled", p.getBoolean("fd_on", false))
             .put("dry_run", p.getBoolean("fd_dry_run", true))
             .put("notional_usdt", num("fd_notional", 100.0))
