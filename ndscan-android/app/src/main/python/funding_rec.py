@@ -8,6 +8,7 @@
   bid_*    — bid із відповіді на запит, надісланий телефоном у T+X с: за ним приблизно виконався б SELL;
   half_ms  — через скільки мс після T ціна вперше впала на половину фандингу (пусто — не впала за 60 с);
   net0/net1_* — шорт, надісланий у T+0 / T+1 с, з виходом по ask у T+60 с / T+300 с, мінус комісія, %.
+У funding_path.csv — повний рух ціни від T-10 с до T+60 с: за ним перевіряємо варіанти виходу (трейлінг тощо).
 """
 import csv, os, statistics, threading, time
 
@@ -20,12 +21,14 @@ LATE_MS = 700      # запит пішов пізніше за план біль
 HEAD = (["time_utc", "symbol", "funding_pct", "vol24_musdt", "rtt_ms", "trades_60s", "px_before", "bid_before", "half_ms"]
         + [f"px_{a:g}" for a in AT] + [f"bid_{a:g}" for a in BID_AT]
         + ["ask_60", "ask_300", "net0_60", "net0_300", "net1_60", "net1_300"])
+PATH_HEAD = ["time_utc", "symbol", "funding_pct", "path"]    # path: "мс_від_T:ціна мс:ціна …" — усі зміни ціни угод
+SNAP_AT = [2, 5, 10, 15, 20, 30, 45, 60]     # знімок = останні 1000 угод; на гарячій монеті це лише секунди
 _csv_lock = threading.Lock()
 
 
 class Recorder:
     def __init__(self, data_dir, log):
-        self.path = os.path.join(data_dir, "funding_ticks.csv")
+        self.dir = data_dir
         self.log = log
         self.api = BingX("", "", False)
         self.offset, self.rtt = 0, 0
@@ -84,30 +87,34 @@ class Recorder:
         got = {}
         # Кожен запит у своєму потоці, щоб повільна відповідь не зсувала наступні.
         th = [threading.Thread(target=self._bid_at, args=(s, T, a, got), daemon=True) for a in BID_AT]
-        for t in th: t.start()
-        for t in th: t.join(30)
-        ask60 = book(60)[1]
         tr = {}
-        for x in api.req("GET", "/openApi/swap/v2/quote/trades", {"symbol": s, "limit": 1000}, auth=False) or []:
-            tr[x.get("fillId") or (x["time"], x["price"], x["qty"])] = (int(x["time"]), _f(x["price"]))
-        tr = sorted(tr.values(), key=lambda x: x[0])
+        th.append(threading.Thread(target=self._trades, args=(s, T, tr), daemon=True))
+        for t in th: t.start()
+        for t in th[:-1]: t.join(30)
+        ask60 = book(60)[1]
+        th[-1].join(30)
+        tr = sorted(dict(tr).values())
         covered = bool(tr) and tr[0][0] < T          # чи дістає знімок до моменту нарахування
-        def px(at): return next((p for t, p in reversed(tr) if t < T + at * 1000), "") if covered else ""
+        def px(at): return next((p for t, _, p in reversed(tr) if t < T + at * 1000), "") if covered else ""
         pb, half = px(0), ""
         if pb:
             lvl = pb * (1 - abs(rate) / 2)
-            half = next((t - T for t, p in tr if t >= T and p <= lvl and t <= T + 60_000), "")
+            half = next((t - T for t, _, p in tr if t >= T and p <= lvl and t <= T + 60_000), "")
         ask300 = book(300)[1]
         net = lambda b, a: round((b - a) / b * 100 - FEE_PCT, 3) if b and a else ""
         row = dict(time_utc=time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(T / 1000)), symbol=s, funding_pct=round(rate * 100, 4),
-                   vol24_musdt=round(vol / 1e6, 2), rtt_ms=self.rtt, trades_60s=sum(T <= t <= T + 60_000 for t, _ in tr) if covered else "",
+                   vol24_musdt=round(vol / 1e6, 2), rtt_ms=self.rtt, trades_60s=sum(T <= t <= T + 60_000 for t, _, _ in tr) if covered else "",
                    px_before=pb, bid_before=before or "", half_ms=half, ask_60=ask60 or "", ask_300=ask300 or "",
                    net0_60=net(got.get(0), ask60), net0_300=net(got.get(0), ask300),
                    net1_60=net(got.get(1), ask60), net1_300=net(got.get(1), ask300))
         # px_0 — перша угода ПІСЛЯ нарахування не раніше T; px_before — остання до нього
-        for a in AT: row[f"px_{a:g}"] = px(a) if a else next((p for t, p in tr if t >= T), "") if covered else ""
+        for a in AT: row[f"px_{a:g}"] = px(a) if a else next((p for t, _, p in tr if t >= T), "") if covered else ""
         for a in BID_AT: row[f"bid_{a:g}"] = got.get(a) or ""
-        self._write(row)
+        self._write("funding_ticks.csv", HEAD, row)
+        path, last = [], None
+        for t, _, p in tr:
+            if T - 10_000 <= t <= T + 60_000 and p != last: path.append(f"{t - T}:{p:g}"); last = p
+        self._write("funding_path.csv", PATH_HEAD, dict(row, path=" ".join(path)))
         self.log(f"запис цін {s}: фандинг {row['funding_pct']}%, половина падіння за {half if half != '' else '—'} мс, "
                  f"шорт після нарахування дав би {row['net0_60']}% за 60 с")
 
@@ -123,15 +130,27 @@ class Recorder:
             got[at] = _f(b.get("bidPrice", b.get("bid_price"))) or None
         except Exception: pass
 
-    def _write(self, row):
+    def _trades(self, s, T, out):
+        """Стрічка угод кількома знімками; ключ fillId прибирає повтори."""
+        api = BingX("", "", False)
+        for a in SNAP_AT:
+            self._wait(T + a * 1000)
+            try:
+                for x in api.req("GET", "/openApi/swap/v2/quote/trades", {"symbol": s, "limit": 1000}, auth=False) or []:
+                    k = x.get("fillId") or f"{x['time']}{x['price']}{x['qty']}"
+                    out[k] = (int(x["time"]), str(k).zfill(24), _f(x["price"]))
+            except Exception: pass
+
+    def _write(self, name, head, row):
         with _csv_lock:
-            new = not os.path.exists(self.path)
-            with open(self.path, "a", newline="", encoding="utf-8-sig") as f:
-                w = csv.DictWriter(f, HEAD)
+            path = os.path.join(self.dir, name)
+            new = not os.path.exists(path)
+            with open(path, "a", newline="", encoding="utf-8-sig") as f:
+                w = csv.DictWriter(f, head)
                 if new: w.writeheader()
-                w.writerow({k: row.get(k, "") for k in HEAD})
+                w.writerow({k: row.get(k, "") for k in head})
         try:
-            import pubsink; pubsink.csv_row("funding_ticks.csv", HEAD, row)
+            import pubsink; pubsink.csv_row(name, head, row)
         except Exception: pass
 
 

@@ -192,7 +192,7 @@ fun LogScreen() {
 
 private fun shareLog(ctx: android.content.Context) {
     // Постійні файли з Download/ndscan: журнали CSV і ndscan_log.txt
-    val uris = ArrayList(listOf("trades.csv", "funding_ticks.csv", "funding_journal.csv", PublicStore.LOG).mapNotNull { PublicStore.uriFor(it) })
+    val uris = ArrayList(listOf("trades.csv", "funding_ticks.csv", "funding_path.csv", "funding_journal.csv", PublicStore.LOG).mapNotNull { PublicStore.uriFor(it) })
     if (uris.isNotEmpty()) {
         ctx.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND_MULTIPLE).apply {
             type = "text/*"; putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris); addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
