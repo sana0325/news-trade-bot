@@ -1,9 +1,12 @@
 """
-Перемикач стратегій: strategy.json {"mode": "AUTO" | "NDSCAN" | "FUNDING"} (пише застосунок, діє одразу).
+Перемикач стратегій: strategy.json {"mode": "AUTO" | "NDSCAN" | "FUNDING", "market": true} (пише застосунок, діє одразу).
   NDSCAN  — торгує лише ndscan, як раніше;
   FUNDING — торгує лише FUNDING, нові входи ndscan пропускаються (відкриті угоди супроводжуються далі);
   AUTO    — ndscan входить, лише коли монета вже йде в бік сигналу, у консолідації пропускає; FUNDING торгує
             у свої вікна біля нарахування.
+Напрям ринку (лише AUTO, "market"): BTC за 7 днів виріс більше ніж на 5% — ndscan бере тільки LONG; стоїть або падає —
+тільки SHORT. Сигнал в інший бік пропускається, не перевертається. На 2 роках правило прибирає збиткові входи, але
+саме по собі дає близько нуля.
 Рух: «ефективність» E за 8 годин = (ціна тепер - ціна 8 г тому) / сума модулів 15-хвилинних змін, зі знаком напряму.
 +1 — рух без відкатів у бік сигналу, 0 — консолідація, -1 — рух проти сигналу. Поріг 0.15 — з тесту на 120 монетах.
 """
@@ -11,6 +14,8 @@ import json, os, time
 
 MODES = ("AUTO", "NDSCAN", "FUNDING")
 BARS, TF_MS, MIN_EFF = 32, 900_000, 0.15
+MKT_H, MKT_UP = 168, 5.0
+_mkt = {"ts": 0.0, "chg": 0.0}
 
 
 def mode(data_dir):
@@ -20,6 +25,28 @@ def mode(data_dir):
         return m if m in MODES else "NDSCAN"
     except Exception:
         return "NDSCAN"
+
+
+def market_on(data_dir):
+    try:
+        with open(os.path.join(data_dir, "strategy.json"), encoding="utf-8-sig") as f:
+            return bool(json.load(f).get("market", True))
+    except Exception:
+        return True
+
+
+def market(api):
+    """(дозволений напрям, пояснення) за зміною BTC за 7 днів; кеш 10 хв. Помилку мережі віддає викликачу."""
+    now = time.time()
+    if now - _mkt["ts"] > 600:
+        d = api.req("GET", "/openApi/swap/v3/quote/klines", {"symbol": "BTC-USDT", "interval": "1h", "limit": MKT_H + 3}, auth=False) or []
+        cl = [c for t, c in sorted((int(k["time"]), float(k["close"])) for k in d) if t + 3600_000 <= now * 1000][-(MKT_H + 1):]
+        if len(cl) < MKT_H + 1: raise RuntimeError("замало свічок BTC")
+        _mkt.update(ts=now, chg=(cl[-1] / cl[0] - 1) * 100)
+    chg = _mkt["chg"]
+    kind = "росте" if chg > MKT_UP else "падає" if chg < -MKT_UP else "стоїть"
+    dirn = "LONG" if chg > MKT_UP else "SHORT"
+    return dirn, f"ринок {kind} (BTC 7д {chg:+.1f}%) — тільки {dirn}"
 
 
 def efficiency(closes):

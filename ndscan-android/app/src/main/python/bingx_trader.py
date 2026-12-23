@@ -187,6 +187,10 @@ class Trader:
             self.log(f"BingX драбинка: сходинки {[f'{x:g}' for x in self.steps]}, маржа {self.margin_pct * 100:g}% бази, "
                      f"відкат при просадці {self.dd_pct:g}%")
             self._position_size("старт", self._closed_balance(bal))
+        try:
+            import strategy
+            if strategy.mode(data_dir) == "AUTO" and strategy.market_on(data_dir): self.log("BingX АВТО: " + strategy.market(self.api)[1])
+        except Exception as e: self.log(f"BingX АВТО: напрям ринку: {e}")
         if self.pat_on:
             wait = f"чекаю до {self.pat_wait:g} хв" if self.pat_wait > 0 else "тільки закриті свічки, без очікування"
             self.log(f"BingX підтвердження патерном: свічки {self.pat_tf}, {wait}, без патерну — пропуск")
@@ -279,6 +283,13 @@ class Trader:
         m = strategy.mode(self.data_dir)
         if m == "FUNDING": self.log(f"{tag}: режим FUNDING — нові входи ndscan вимкнено, пропуск"); return
         if m == "AUTO":      # тут вирішує рух монети; розворотний патерн йому суперечить, тож лише записується
+            if strategy.market_on(self.data_dir):
+                try: allowed, why = strategy.market(self.api)
+                except Exception as e: self.log(f"{tag}: АВТО: напрям ринку: {e} — пропуск"); return
+                if dirn != allowed:
+                    self.log(f"{tag}: АВТО: {why}, сигнал {dirn} — пропуск")
+                    self._csv(event="SKIP_MARKET", time_utc=self._now(), symbol=symbol, type=typ, dir=dirn, how=why, signal_id=sid)
+                    return
             try: ok, why = strategy.trend(self.api, sym, dirn)
             except Exception as e: self.log(f"{tag}: АВТО: свічки: {e} — пропуск"); return
             if not ok:

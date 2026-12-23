@@ -156,6 +156,7 @@ fun HomeScreen() {
 private fun ModeCard() {
     val ctx = LocalContext.current
     var mode by remember { mutableStateOf(Settings.mode(ctx)) }
+    var market by remember { mutableStateOf(Settings.byMarket(ctx)) }
     var dry by remember { mutableStateOf(Settings.fundingDry(ctx)) }
     var confirm by remember { mutableStateOf(false) }
     Card { Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -174,6 +175,10 @@ private fun ModeCard() {
             "FUNDING" -> "Лише шорт перед негативним фандингом. Нових угод ndscan немає, відкриті супроводжуються."
             else -> "Лише ndscan, як раніше. Funding не торгує."
         }, color = Color(0xFF9AA4B2), fontSize = 13.sp)
+        if (mode == "AUTO") Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text("ndscan за ринком: росте — лонг, стоїть або падає — шорт", Modifier.weight(1f))
+            Switch(checked = market, onCheckedChange = { Settings.setByMarket(ctx, it); market = it })
+        }
         if (mode != "NDSCAN") Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text(if (dry) "Funding: без реальних угод" else "⚠️ Funding: реальні угоди", Modifier.weight(1f), color = if (dry) Amber else Red)
             Switch(checked = !dry, onCheckedChange = { if (it) confirm = true else { Settings.setFundingDry(ctx, true); dry = true } })

@@ -99,6 +99,8 @@ object Settings {
     /** Перемикач стратегій: AUTO / NDSCAN / FUNDING (strategy.json, діє одразу). */
     fun mode(ctx: Context): String = secure(ctx).getString("strat_mode", "AUTO") ?: "AUTO"
     fun setMode(ctx: Context, m: String) { secure(ctx).edit().putString("strat_mode", m).commit(); writeFunding(ctx) }
+    fun byMarket(ctx: Context): Boolean = secure(ctx).getBoolean("strat_market", true)
+    fun setByMarket(ctx: Context, v: Boolean) { secure(ctx).edit().putBoolean("strat_market", v).commit(); writeFunding(ctx) }
     fun fundingDry(ctx: Context): Boolean = secure(ctx).getBoolean("fd_dry_run", true)
     fun setFundingDry(ctx: Context, v: Boolean) { secure(ctx).edit().putBoolean("fd_dry_run", v).commit(); writeFunding(ctx) }
 
@@ -106,7 +108,7 @@ object Settings {
     fun writeFunding(ctx: Context) {
         val p = secure(ctx)
         fun num(k: String, d: Double) = p.getString(k, null)?.trim()?.replace(" ", "")?.toDoubleOrNull() ?: d
-        File(ctx.filesDir, "strategy.json").writeText(JSONObject().put("mode", mode(ctx)).toString())
+        File(ctx.filesDir, "strategy.json").writeText(JSONObject().put("mode", mode(ctx)).put("market", byMarket(ctx)).toString())
         File(ctx.filesDir, "funding.json").writeText(JSONObject()
             .put("record", p.getBoolean("fd_record", true))
             .put("dry_run", p.getBoolean("fd_dry_run", true))
