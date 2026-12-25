@@ -101,6 +101,8 @@ object Settings {
     fun setMode(ctx: Context, m: String) { secure(ctx).edit().putString("strat_mode", m).commit(); writeFunding(ctx) }
     fun byMarket(ctx: Context): Boolean = secure(ctx).getBoolean("strat_market", true)
     fun setByMarket(ctx: Context, v: Boolean) { secure(ctx).edit().putBoolean("strat_market", v).commit(); writeFunding(ctx) }
+    fun snapTest(ctx: Context): Boolean = secure(ctx).getBoolean("fd_snap", false)
+    fun setSnapTest(ctx: Context, v: Boolean) { secure(ctx).edit().putBoolean("fd_snap", v).commit(); writeFunding(ctx) }
     fun fundingDry(ctx: Context): Boolean = secure(ctx).getBoolean("fd_dry_run", true)
     fun setFundingDry(ctx: Context, v: Boolean) { secure(ctx).edit().putBoolean("fd_dry_run", v).commit(); writeFunding(ctx) }
 
@@ -111,6 +113,7 @@ object Settings {
         File(ctx.filesDir, "strategy.json").writeText(JSONObject().put("mode", mode(ctx)).put("market", byMarket(ctx)).toString())
         File(ctx.filesDir, "funding.json").writeText(JSONObject()
             .put("record", p.getBoolean("fd_record", true))
+            .put("snap", snapTest(ctx))
             .put("dry_run", p.getBoolean("fd_dry_run", true))
             .put("notional_usdt", num("fd_notional", 100.0))
             .put("leverage", num("fd_leverage", 5.0).toInt())

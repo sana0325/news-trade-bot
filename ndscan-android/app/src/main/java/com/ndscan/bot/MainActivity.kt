@@ -158,6 +158,8 @@ private fun ModeCard() {
     var mode by remember { mutableStateOf(Settings.mode(ctx)) }
     var market by remember { mutableStateOf(Settings.byMarket(ctx)) }
     var dry by remember { mutableStateOf(Settings.fundingDry(ctx)) }
+    var snap by remember { mutableStateOf(Settings.snapTest(ctx)) }
+    var confirmSnap by remember { mutableStateOf(false) }
     var confirm by remember { mutableStateOf(false) }
     Card { Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text("Стратегія", fontSize = 18.sp, fontWeight = FontWeight.Bold)
@@ -183,7 +185,18 @@ private fun ModeCard() {
             Text(if (dry) "Funding: без реальних угод" else "⚠️ Funding: реальні угоди", Modifier.weight(1f), color = if (dry) Amber else Red)
             Switch(checked = !dry, onCheckedChange = { if (it) confirm = true else { Settings.setFundingDry(ctx, true); dry = true } })
         }
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text((if (snap) "⚠️ " else "") + "Тест: шорт у мить нарахування (реальні ~5 USDT)", Modifier.weight(1f), color = if (snap) Red else Color.Unspecified)
+            Switch(checked = snap, onCheckedChange = { if (it) confirmSnap = true else { Settings.setSnapTest(ctx, false); snap = false } })
+        }
     } }
+    if (confirmSnap) AlertDialog(
+        onDismissRequest = { confirmSnap = false },
+        title = { Text("Тест на реальні гроші?") },
+        text = { Text("До 10 коротких шортів по ~5 USDT (близько 1 USDT маржі), не більше одного на годину, стоп 5%. Потрібен реальний рахунок, не демо. Потім тест зупиниться сам.") },
+        confirmButton = { TextButton(onClick = { Settings.setSnapTest(ctx, true); snap = true; confirmSnap = false }) { Text("Так, запустити", color = Red) } },
+        dismissButton = { TextButton(onClick = { confirmSnap = false }) { Text("Скасувати") } },
+    )
     if (confirm) AlertDialog(
         onDismissRequest = { confirm = false },
         title = { Text("Funding на реальні гроші?") },
@@ -236,7 +249,7 @@ fun LogScreen() {
 
 private fun shareLog(ctx: android.content.Context) {
     // Постійні файли з Download/ndscan: журнали CSV і ndscan_log.txt
-    val uris = ArrayList(listOf("trades.csv", "funding_ticks.csv", "funding_path.csv", "funding_journal.csv", PublicStore.LOG).mapNotNull { PublicStore.uriFor(it) })
+    val uris = ArrayList(listOf("trades.csv", "funding_ticks.csv", "funding_path.csv", "funding_journal.csv", "funding_snap.csv", PublicStore.LOG).mapNotNull { PublicStore.uriFor(it) })
     if (uris.isNotEmpty()) {
         ctx.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND_MULTIPLE).apply {
             type = "text/*"; putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris); addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
