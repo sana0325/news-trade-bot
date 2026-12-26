@@ -21,5 +21,14 @@ adb shell cat $L | grep -q "режим FUNDING: СУХИЙ" || fail "бот не
 adb shell cat $L | grep -q "вихід +120 с" || fail "вихід не 120 с"
 adb shell cat $L | grep -qiE "впав|Traceback|ndscan" && fail "помилка в лозі"
 adb shell pidof $P || fail "застосунок упав"
+read -r _ Y <<< "$xy"; adb shell input swipe 60 $Y 700 $Y 300; sleep 2     # рядок вкладок прокрутився — повернути
 tap "Головна" && tap "СТОП" || fail "СТОП"; sleep 5; shot stopped
+adb shell cat $L | tail -5
+pip -q install pillow; python3 - <<'E'
+import base64,glob,io
+from PIL import Image
+for f in sorted(glob.glob("/tmp/shots/*.png")):
+    im=Image.open(f).convert("RGB"); im.thumbnail((420,900)); b=io.BytesIO(); im.save(b,"JPEG",quality=60)
+    print("SHOT",f.split("/")[-1],base64.b64encode(b.getvalue()).decode())
+E
 echo OK

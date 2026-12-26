@@ -2,7 +2,7 @@ name: Build Funding APK
 
 on:
   push:
-    paths: ["ndscan-android/**", ".github/workflows/build-funding-apk.yml"]
+    paths: ["ndscan-android/**", ".github/workflows/build-funding-apk.yml", ".github/funding-emu-test.sh"]
   workflow_dispatch:
 
 permissions:
