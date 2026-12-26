@@ -19,7 +19,11 @@ tap "СТАРТ" || fail "СТАРТ"; sleep 30; shot running
 if [ $B = ndscan ]; then TABS="Сигнали Звіт Налаштування"; else TABS="Угоди Лог Налаштування"; fi
 for t in $TABS; do tap "$t" || fail "$t"; shot "tab_$(date +%s)"; done
 adb shell cat $L | tail -60
-adb shell cat $L | grep -qE "впав|Traceback" && fail "помилка в лозі"
+# Binance не пускає сервери GitHub у США (HTTP 451), тож сканер ndscan тут не стартує. Дозволено лише цю причину падіння.
+ALL=$(adb shell cat $L | grep -cE "Traceback|Бот впав")
+GEO=$(adb shell cat $L | grep -c "HTTPError: 451 Client Error.*fapi.binance.com")
+echo "падінь у лозі: $((ALL / 2)), з них через Binance 451: $GEO"
+[ "$ALL" -le $((GEO * 2)) ] || fail "помилка в лозі"
 if [ $B = ndscan ]; then
   adb shell cat $L | grep -q "\[NFP Gold\] старт: DRY-RUN" || fail "NFP Gold не стартував"
   adb shell cat $L | grep -q "\[FUNDING\]" && fail "у ndscan не має бути FUNDING"
