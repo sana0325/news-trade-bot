@@ -141,6 +141,7 @@ fun HomeScreen() {
             Row2("Депозитів", s.deposits.toString())
             Row2("Сигналів за 6г", s.signals6h.toString())
             Row2("BingX", Settings.okxMode(ctx) + if (s.trades > 0) " · угод ${s.trades}" else "")
+            Row2("NFP Gold", Settings.nfpLabel(ctx))
         } }
 
         Card { Column(Modifier.fillMaxWidth().padding(16.dp)) {
@@ -157,14 +158,10 @@ private fun ModeCard() {
     val ctx = LocalContext.current
     var mode by remember { mutableStateOf(Settings.mode(ctx)) }
     var market by remember { mutableStateOf(Settings.byMarket(ctx)) }
-    var dry by remember { mutableStateOf(Settings.fundingDry(ctx)) }
-    var snap by remember { mutableStateOf(Settings.snapTest(ctx)) }
-    var confirmSnap by remember { mutableStateOf(false) }
-    var confirm by remember { mutableStateOf(false) }
     Card { Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text("Стратегія", fontSize = 18.sp, fontWeight = FontWeight.Bold)
+        Text("Режим ndscan", fontSize = 18.sp, fontWeight = FontWeight.Bold)
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            for ((m, label) in listOf("AUTO" to "Авто", "NDSCAN" to "ndscan", "FUNDING" to "Funding")) {
+            for ((m, label) in listOf("AUTO" to "Авто", "NDSCAN" to "ndscan", "PAUSE" to "Пауза")) {
                 val on = mode == m
                 Button(onClick = { Settings.setMode(ctx, m); mode = m }, modifier = Modifier.weight(1f),
                     contentPadding = PaddingValues(4.dp),
@@ -173,37 +170,15 @@ private fun ModeCard() {
             }
         }
         Text(when (mode) {
-            "AUTO" -> "ndscan входить, лише коли монета вже йде в бік сигналу; у консолідації чекає. Funding торгує перед нарахуваннями."
-            "FUNDING" -> "Лише шорт перед негативним фандингом. Нових угод ndscan немає, відкриті супроводжуються."
-            else -> "Лише ndscan, як раніше. Funding не торгує."
+            "AUTO" -> "ndscan входить, лише коли монета вже йде в бік сигналу; у консолідації чекає."
+            "PAUSE" -> "Нових угод ndscan немає, відкриті супроводжуються. NFP Gold працює далі."
+            else -> "Вхід за сигналом, як раніше."
         }, color = Color(0xFF9AA4B2), fontSize = 13.sp)
         if (mode == "AUTO") Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text("ndscan за ринком: росте — лонг, стоїть або падає — шорт", Modifier.weight(1f))
             Switch(checked = market, onCheckedChange = { Settings.setByMarket(ctx, it); market = it })
         }
-        if (mode != "NDSCAN") Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text(if (dry) "Funding: без реальних угод" else "⚠️ Funding: реальні угоди", Modifier.weight(1f), color = if (dry) Amber else Red)
-            Switch(checked = !dry, onCheckedChange = { if (it) confirm = true else { Settings.setFundingDry(ctx, true); dry = true } })
-        }
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text((if (snap) "⚠️ " else "") + "Тест: шорт у мить нарахування (реальні ~5 USDT)", Modifier.weight(1f), color = if (snap) Red else Color.Unspecified)
-            Switch(checked = snap, onCheckedChange = { if (it) confirmSnap = true else { Settings.setSnapTest(ctx, false); snap = false } })
-        }
     } }
-    if (confirmSnap) AlertDialog(
-        onDismissRequest = { confirmSnap = false },
-        title = { Text("Тест на реальні гроші?") },
-        text = { Text("До 10 коротких шортів по ~5 USDT (близько 1 USDT маржі), не більше одного на годину, стоп 5%. Потрібен реальний рахунок, не демо. Потім тест зупиниться сам.") },
-        confirmButton = { TextButton(onClick = { Settings.setSnapTest(ctx, true); snap = true; confirmSnap = false }) { Text("Так, запустити", color = Red) } },
-        dismissButton = { TextButton(onClick = { confirmSnap = false }) { Text("Скасувати") } },
-    )
-    if (confirm) AlertDialog(
-        onDismissRequest = { confirm = false },
-        title = { Text("Funding на реальні гроші?") },
-        text = { Text("Бот сам відкриватиме шорти перед нарахуванням фандингу на рахунку з ключами BingX. Розмір угоди — у налаштуваннях.") },
-        confirmButton = { TextButton(onClick = { Settings.setFundingDry(ctx, false); dry = false; confirm = false }) { Text("Так, реальні угоди", color = Red) } },
-        dismissButton = { TextButton(onClick = { confirm = false }) { Text("Скасувати") } },
-    )
 }
 
 @Composable
@@ -249,7 +224,7 @@ fun LogScreen() {
 
 private fun shareLog(ctx: android.content.Context) {
     // Постійні файли з Download/ndscan: журнали CSV і ndscan_log.txt
-    val uris = ArrayList(listOf("trades.csv", "funding_ticks.csv", "funding_path.csv", "funding_journal.csv", "funding_snap.csv", PublicStore.LOG).mapNotNull { PublicStore.uriFor(it) })
+    val uris = ArrayList(listOf("trades.csv", "funding_ticks.csv", "funding_path.csv", "funding_journal.csv", "nfp_journal.csv", PublicStore.LOG).mapNotNull { PublicStore.uriFor(it) })
     if (uris.isNotEmpty()) {
         ctx.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND_MULTIPLE).apply {
             type = "text/*"; putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris); addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -449,26 +424,6 @@ fun SettingsScreen() {
             Settings.requestNfpTest(ctx)
             android.widget.Toast.makeText(ctx, "Тест NFP: «реліз» через 60 с після того, як бот це побачить (бот має бути запущений). Дивіться Лог.", android.widget.Toast.LENGTH_LONG).show()
         }, modifier = Modifier.fillMaxWidth()) { Text("Тест NFP (dry-run, реліз через 60 с)") }
-
-        Section("FUNDING (шорт перед негативним фандингом)")
-        ToggleRow("fd_record", "Запис цін біля нарахування (без угод)", true)
-        Text("Коли FUNDING торгує і чи на реальні гроші — перемикач на головному екрані.", color = Color.Gray, fontSize = 12.sp)
-        Field("fd_notional", "Розмір угоди, USDT (з плечем)", "100", number = true)
-        Field("fd_leverage", "Плече", "5", number = true)
-        Field("fd2_threshold", "Поріг фандингу, % (0.3 = -0.3% і нижче)", "0.3", number = true)
-        Field("fd2_interval", "Нарахування не частіше ніж раз на, год", "4", number = true)
-        Field("fd2_turnover", "Мін. оборот, USDT за хвилину", "5000", number = true)
-        Field("fd2_enter_sec", "Вхід за N секунд до нарахування", "300", number = true)
-        Field("fd2_exit_sec", "Вихід через N секунд після", "180", number = true)
-        Field("fd2_stop", "Захисний стоп, %", "5", number = true)
-        Field("fd_max_n", "Макс. угод на нарахування", "2", number = true)
-        var fdStats by remember { mutableStateOf("") }
-        OutlinedButton(onClick = {
-            fdStats = runCatching {
-                Python.getInstance().getModule("runner").callAttr("funding_stats", ctx.filesDir.absolutePath).toString()
-            }.getOrElse { "Помилка: $it" }
-        }, modifier = Modifier.fillMaxWidth()) { Text("Статистика FUNDING") }
-        if (fdStats.isNotEmpty()) Text(fdStats, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
 
         Section("Сканер (змінні оточення ndscan)")
         ENV_FIELDS.forEach { (k, def) -> Field("env_$k", k, def, number = true) }

@@ -1,6 +1,8 @@
 #!/bin/bash
-# Запускає застосунок Funding на емуляторі: екрани, СТАРТ, бот працює, СТОП.
-P=com.ndscan.funding; L=/sdcard/Download/fundbot/fundbot_log.txt; mkdir -p /tmp/shots
+# Запускає застосунок (funding або ndscan) на емуляторі: екрани, СТАРТ, бот працює, СТОП.
+B=${1:-funding}
+if [ $B = ndscan ]; then P=com.ndscan.bot; L=/sdcard/Download/ndscan/ndscan_log.txt; else P=com.ndscan.funding; L=/sdcard/Download/fundbot/fundbot_log.txt; fi
+mkdir -p /tmp/shots
 shot() { adb exec-out screencap -p > /tmp/shots/$1.png; }
 tap() {   # натиснути елемент за текстом
   adb shell uiautomator dump /sdcard/u.xml >/dev/null; adb pull /sdcard/u.xml /tmp/u.xml >/dev/null
@@ -14,12 +16,19 @@ fail() { shot fail; adb logcat -d | grep -E "AndroidRuntime|python" | tail -60; 
 adb shell dumpsys deviceidle whitelist +$P >/dev/null; adb shell am force-stop $P
 adb shell am start -n $P/com.ndscan.bot.MainActivity; sleep 15; shot home
 tap "СТАРТ" || fail "СТАРТ"; sleep 30; shot running
-for t in "Угоди" "Лог" "Налаштування"; do tap "$t" || fail "$t"; shot "tab_$(date +%s)"; done
-adb shell cat $L
-adb shell cat $L | grep -q "START Funding" || fail "немає START"
-adb shell cat $L | grep -q "режим FUNDING: СУХИЙ" || fail "бот не працює або не сухий режим"
-adb shell cat $L | grep -q "вихід +120 с" || fail "вихід не 120 с"
-adb shell cat $L | grep -qiE "впав|Traceback|ndscan" && fail "помилка в лозі"
+if [ $B = ndscan ]; then TABS="Сигнали Звіт Налаштування"; else TABS="Угоди Лог Налаштування"; fi
+for t in $TABS; do tap "$t" || fail "$t"; shot "tab_$(date +%s)"; done
+adb shell cat $L | tail -60
+adb shell cat $L | grep -qE "впав|Traceback" && fail "помилка в лозі"
+if [ $B = ndscan ]; then
+  adb shell cat $L | grep -q "\[NFP Gold\] старт: DRY-RUN" || fail "NFP Gold не стартував"
+  adb shell cat $L | grep -q "\[FUNDING\]" && fail "у ndscan не має бути FUNDING"
+else
+  adb shell cat $L | grep -q "START Funding" || fail "немає START"
+  adb shell cat $L | grep -q "режим FUNDING: СУХИЙ" || fail "бот не працює або не сухий режим"
+  adb shell cat $L | grep -q "вихід +120 с" || fail "вихід не 120 с"
+  adb shell cat $L | grep -qi "ndscan" && fail "зайве в лозі"
+fi
 adb shell pidof $P || fail "застосунок упав"
 read -r _ Y <<< "$xy"; adb shell input swipe 60 $Y 700 $Y 300; sleep 2     # рядок вкладок прокрутився — повернути
 tap "Головна" && tap "СТОП" || fail "СТОП"; sleep 5; shot stopped

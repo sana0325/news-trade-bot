@@ -58,7 +58,7 @@ def run(data_dir, env_json, sink):
         _nfp_thread = threading.Thread(target=_nfp, args=(data_dir, sink), daemon=True)
         _nfp_thread.start()
     if _fund_thread is None or not _fund_thread.is_alive():
-        _fund_thread = threading.Thread(target=_funding, args=(data_dir, sink), daemon=True, name="funding")
+        _fund_thread = threading.Thread(target=_funding_leftover, args=(data_dir, sink), daemon=True, name="funding")
         _fund_thread.start()
     while not _stop:
         m = None
@@ -93,23 +93,29 @@ def _nfp(data_dir, sink):
         _log(_mod, sink, "[NFP Gold] " + traceback.format_exc().strip().splitlines()[-1])
 
 
-def _funding(data_dir, sink):
-    """FUNDING в окремому потоці; власний таймер за часом сервера, не залежить від ndscan і NFP."""
+def _funding_leftover(data_dir, sink):
+    """Фандинг тепер окремий застосунок (fundbot.py). Тут лише дозакриваємо шорт, що лишився від старої версії ndscan."""
     try:
         import funding
-        funding.run_loop(data_dir, lambda line: _log(_mod, sink, line), lambda: _stop, lambda t: _tg(_mod, t))
+        f = None
+        while not _stop:
+            try:
+                with open(os.path.join(data_dir, "funding_open.json"), encoding="utf-8-sig") as fp: left = json.load(fp)
+            except Exception: left = {}
+            if not left: return
+            if f is None: f = funding.Funding(data_dir, lambda line: _log(_mod, sink, line), lambda t: _tg(_mod, t))
+            try:
+                if not f.synced: f.sync()
+                f.recover()
+            except Exception as e: f.log(f"добір незакритих: {e}")
+            _sleep_plain(30)
     except BaseException:
         _log(_mod, sink, "[FUNDING] " + traceback.format_exc().strip().splitlines()[-1])
 
 
-def funding_stats(data_dir):
-    try:
-        import funding
-        import funding_rec
-        import funding_snap
-        return funding.stats(data_dir) + "\n\n" + funding_snap.stats(data_dir) + "\n\n" + funding_rec.stats(data_dir)
-    except Exception:
-        return traceback.format_exc()
+def _sleep_plain(sec):
+    end = time.time() + sec
+    while not _stop and time.time() < end: time.sleep(1)
 
 
 def stop():

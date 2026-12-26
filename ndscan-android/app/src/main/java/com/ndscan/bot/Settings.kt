@@ -97,16 +97,11 @@ object Settings {
             .put("nfp_dates", dates).toString(1))
     }
 
-    /** Перемикач стратегій: AUTO / NDSCAN / FUNDING (strategy.json, діє одразу). */
-    fun mode(ctx: Context): String = if (BuildConfig.FUNDING) "FUNDING" else secure(ctx).getString("strat_mode", "AUTO") ?: "AUTO"
+    /** Режим ndscan: AUTO / NDSCAN / PAUSE (strategy.json, діє одразу). «Funding» зі старої версії = нових угод ndscan немає. */
+    fun mode(ctx: Context): String = if (BuildConfig.FUNDING) "FUNDING" else (secure(ctx).getString("strat_mode", "AUTO") ?: "AUTO").let { if (it == "FUNDING") "PAUSE" else it }
     fun setMode(ctx: Context, m: String) { secure(ctx).edit().putString("strat_mode", m).commit(); writeFunding(ctx) }
     fun byMarket(ctx: Context): Boolean = secure(ctx).getBoolean("strat_market", true)
     fun setByMarket(ctx: Context, v: Boolean) { secure(ctx).edit().putBoolean("strat_market", v).commit(); writeFunding(ctx) }
-    fun snapTest(ctx: Context): Boolean = secure(ctx).getBoolean("fd_snap", false)
-    fun setSnapTest(ctx: Context, v: Boolean) { secure(ctx).edit().putBoolean("fd_snap", v).commit(); writeFunding(ctx) }
-    fun fundingDry(ctx: Context): Boolean = secure(ctx).getBoolean("fd_dry_run", true)
-    fun setFundingDry(ctx: Context, v: Boolean) { secure(ctx).edit().putBoolean("fd_dry_run", v).commit(); writeFunding(ctx) }
-
     // ---- окремий застосунок Funding ----
 
     /** DRY — без ордерів, DEMO — ордери на демо-рахунку, LIVE — реальні. */
@@ -130,18 +125,18 @@ object Settings {
         return null
     }
 
-    val FD_NOTIONAL = if (BuildConfig.FUNDING) "30" else "100"
-    val FD_EXIT = if (BuildConfig.FUNDING) "120" else "180"
-    val FD_MAX_N = if (BuildConfig.FUNDING) "1" else "2"
+    const val FD_NOTIONAL = "30"
+    const val FD_EXIT = "120"
+    const val FD_MAX_N = "1"
 
-    /** strategy.json і funding.json — модуль FUNDING (перечитується щосекунди, без перезапуску бота). */
+    /** strategy.json, а в застосунку Funding ще й funding.json (перечитується щосекунди, без перезапуску бота). */
     fun writeFunding(ctx: Context) {
         val p = secure(ctx)
         fun num(k: String, d: Double) = p.getString(k, null)?.trim()?.replace(" ", "")?.toDoubleOrNull() ?: d
         File(ctx.filesDir, "strategy.json").writeText(JSONObject().put("mode", mode(ctx)).put("market", byMarket(ctx)).toString())
+        if (!BuildConfig.FUNDING) return
         File(ctx.filesDir, "funding.json").writeText(JSONObject()
             .put("record", p.getBoolean("fd_record", true))
-            .put("snap", snapTest(ctx))
             .put("dry_run", p.getBoolean("fd_dry_run", true))
             .put("notional_usdt", num("fd_notional", FD_NOTIONAL.toDouble()))
             .put("leverage", num("fd_leverage", 5.0).toInt())
@@ -153,6 +148,17 @@ object Settings {
             .put("exit_sec", num("fd2_exit_sec", FD_EXIT.toDouble()))
             .put("max_per_funding", num("fd_max_n", FD_MAX_N.toDouble()).toInt())
             .toString(1))
+    }
+
+    /** Рядок стану NFP Gold для головного екрана: режим і найближча дата релізу. */
+    fun nfpLabel(ctx: Context): String {
+        val p = secure(ctx)
+        if (!p.getBoolean("nfp_on", true)) return "вимкнено"
+        val today = java.time.LocalDate.now().toString()
+        val next = p.getString("nfp_dates", NFP_DATES_DEFAULT)!!.split(',', ' ', ';').map { it.trim() }
+            .filter { Regex("\\d{4}-\\d{2}-\\d{2}").matches(it) && it >= today }.minOrNull() ?: "дат немає"
+        val how = if (p.getBoolean("nfp_dry_run", true)) "без угод" else if (p.getBoolean("bx_demo", true)) "демо" else "РЕАЛ"
+        return "$how · $next"
     }
 
     /** Кнопка «Тест NFP»: потік NFP Gold підхоплює файл і запускає dry-run з релізом через 60 с. */

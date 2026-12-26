@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 import strategy
 from bingx_trader import BingX, BingXError, _f, _round, _step
 
-DEFAULTS = dict(record=True, snap=False, dry_run=True, notional_usdt=100.0, leverage=5, threshold_pct=0.3, min_interval_h=4.0,
+DEFAULTS = dict(record=True, dry_run=True, notional_usdt=100.0, leverage=5, threshold_pct=0.3, min_interval_h=4.0,
                 min_turnover=5000.0, stop_pct=5.0, enter_sec=300.0, exit_sec=180.0, max_per_funding=2)
 LATE_SEC = 30       # телефон проспав вхід більше ніж на стільки — угоду пропускаємо
 NOTE = "v2"         # позначка угод цієї стратегії в журналі (старі рядки — вхід за 5 с до нарахування)
@@ -427,16 +427,6 @@ class Funding:
             except Exception as e:
                 self.log(f"помилка сканування: {e}")
             time.sleep(1)
-
-
-def run_loop(data_dir, log, stopped, tg=None):
-    f = Funding(data_dir, log, tg)
-    import funding_rec      # запис цін працює окремо від торгівлі, навіть коли FUNDING вимкнено
-    threading.Thread(target=funding_rec.run_loop, args=(data_dir, log, stopped, lambda: bool(f.load_cfg()["record"])),
-                     daemon=True, name="funding-rec").start()
-    import funding_snap     # тест входу в мить нарахування: вмикається окремо, мінімальний лот
-    threading.Thread(target=funding_snap.run_loop, args=(f, stopped), daemon=True, name="funding-snap").start()
-    f.run(stopped)
 
 
 def stats(data_dir):

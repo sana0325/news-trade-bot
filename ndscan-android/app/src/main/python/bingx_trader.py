@@ -281,7 +281,7 @@ class Trader:
         if _funding_busy(sym): self.log(f"{tag}: по цій монеті зараз угода FUNDING — пропуск"); return
         import strategy
         m = strategy.mode(self.data_dir)
-        if m == "FUNDING": self.log(f"{tag}: режим FUNDING — нові входи ndscan вимкнено, пропуск"); return
+        if m in ("PAUSE", "FUNDING"): self.log(f"{tag}: пауза — нові входи ndscan вимкнено, пропуск"); return
         if m == "AUTO":      # тут вирішує рух монети; розворотний патерн йому суперечить, тож лише записується
             if strategy.market_on(self.data_dir):
                 try: allowed, why = strategy.market(self.api)

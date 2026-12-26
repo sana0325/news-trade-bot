@@ -3,7 +3,7 @@ name: ndscan persistent logs test
 # Перевірка на емуляторі: Download/ndscan/ndscan_log.txt переживає перезапуск, оновлення і видалення застосунку.
 on:
   push:
-    paths: ["ndscan-android/**", ".github/workflows/ndscan-persist-test.yml"]
+    paths: ["ndscan-android/**", ".github/workflows/ndscan-persist-test.yml", ".github/bot-emu-test.sh"]
   workflow_dispatch:
 
 jobs:
@@ -50,6 +50,7 @@ jobs:
             adb shell am start -n com.ndscan.bot/.MainActivity; sleep 25; adb shell am force-stop com.ndscan.bot
             echo "--- після оновлення:"; adb shell cat /sdcard/Download/ndscan/ndscan_log.txt
             test "$(adb shell cat /sdcard/Download/ndscan/ndscan_log.txt | grep -c '=== START ndscan')" -ge 3
+            bash ../.github/bot-emu-test.sh ndscan
             adb uninstall com.ndscan.bot
             echo "--- після видалення застосунку:"; adb shell ls -l /sdcard/Download/ndscan/
             adb shell ls /sdcard/Download/ndscan/ndscan_log.txt

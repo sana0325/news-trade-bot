@@ -2,7 +2,7 @@ name: Build Funding APK
 
 on:
   push:
-    paths: ["ndscan-android/**", ".github/workflows/build-funding-apk.yml", ".github/funding-emu-test.sh"]
+    paths: ["ndscan-android/**", ".github/workflows/build-funding-apk.yml", ".github/bot-emu-test.sh"]
   workflow_dispatch:
 
 permissions:
@@ -43,7 +43,7 @@ jobs:
           script: |
             adb install /tmp/t.apk
             adb shell am start -n com.ndscan.funding/com.ndscan.bot.MainActivity; sleep 30
-            bash ../.github/funding-emu-test.sh
+            bash ../.github/bot-emu-test.sh funding
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: funding-screens, path: /tmp/shots }
