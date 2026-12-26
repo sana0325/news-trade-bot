@@ -200,12 +200,9 @@ class Funding:
                 self.tg(f"‼️ {s}: перевір позицію вручну"); self._mark_open(s, None); continue
             try:
                 ps = self._side(api)
-                rest = min(self._pos_amt(api, s, ps), qty)
-                if rest > 0:
-                    c = self._contracts().get(s) or {}
-                    self._market_close(api, s, ps, rest, max(0, int(c.get("quantityPrecision", 0))))
-                    if self._pos_amt(api, s, ps) > 0: raise BingXError("позиція лишилась")
-                    self.log(f"{s}: незакритий шорт {rest:g} закрито по ринку"); self._cancel(api, s); self.tg(f"{s}: незакритий шорт закрито по ринку")
+                c = self._contracts().get(s) or {}
+                if self._close_own(api, s, ps, qty, max(0, int(c.get("quantityPrecision", 0)))) is not None:
+                    self.log(f"{s}: незакритий шорт до {qty:g} закрито по ринку"); self._cancel(api, s); self.tg(f"{s}: незакритий шорт закрито по ринку")
                 self._mark_open(s, None)
             except Exception as e:
                 self.log(f"‼️ {s}: не вдалося дозакрити ({e}) — повторю через 30 с")
@@ -265,7 +262,7 @@ class Funding:
         if qty <= 0 or qty < _f(c.get("tradeMinQuantity")) or qty * bid < _f(c.get("tradeMinUSDT")):
             self.log(f"{s}: {cfg['notional_usdt']:g}$ менше мін. лоту — пропуск"); return
         stop = _round(bid * (1 + cfg["stop_pct"] / 100), tick)
-        row = dict(time_utc=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"), mode="DRY" if dry else "LIVE", symbol=s,
+        row = dict(time_utc=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"), mode="DRY" if dry else "DEMO" if api.demo else "LIVE", symbol=s,
                    interval_h=ih, funding_pct=round(rate * 100, 4), qty=qty, limits=stop, limit_src="стоп", note=NOTE)
         plan = f"{s} {fmt(qty)} @~{bid} (~{qty * bid:.0f}$, фандинг {rate * 100:.3f}%), стоп {stop}, вихід через {cfg['exit_sec']:g} с після нарахування"
 
@@ -307,26 +304,18 @@ class Funding:
             if how == "stop":
                 px = self._realized_exit(api, s, entry, qty, t0)
             else:
-                rest = min(self._pos_amt(api, s, ps), qty)
-                if rest > 0: px = self._market_close(api, s, ps, rest, qp)
-                else: how, px = "stop", self._realized_exit(api, s, entry, qty, t0)
-                if self._pos_amt(api, s, ps) > 0:
-                    time.sleep(1)
-                    if self._pos_amt(api, s, ps) > 0: raise BingXError("позиція лишилась після закриття")
+                px = self._close_own(api, s, ps, qty, qp)
+                if px is None: how, px = "stop", self._realized_exit(api, s, entry, qty, t0)
             self._mark_open(s, None)
-            self._cancel(api, s)         # стоп уже не потрібен; скасовуємо після закриття, щоб не лишитись без захисту
+            self._cancel(api, s, stop)         # стоп уже не потрібен; скасовуємо після закриття, щоб не лишитись без захисту
             self._finish(row, entry, how, px, abs(rate) if t_out >= nft else 0.0)
             self.tg(f"{s}: закрито ({'стоп або вручну' if how == 'stop' else 'за часом'}), нетто {row['net_pct']}%")
         except Exception as e:
             self.log(f"⚠️ {s}: помилка в угоді: {e} — закриваю по ринку")
             try:
-                rest = min(self._pos_amt(api, s, ps), qty)
-                if rest > 0: self._market_close(api, s, ps, rest, qp)
-                if self._pos_amt(api, s, ps) > 0:
-                    time.sleep(1)
-                    if self._pos_amt(api, s, ps) > 0: raise BingXError("позиція лишилась")
+                self._close_own(api, s, ps, qty, qp)
                 self._mark_open(s, None)
-                self._cancel(api, s)
+                self._cancel(api, s, stop)
                 self.log(f"{s}: аварійно закрито"); self.tg(f"⚠️ {s}: помилка ({e}), позиції немає")
                 row.update(exit_how="emergency", note=f"{NOTE} {e}"[:200]); self._write_journal(row)
             except Exception as e2:
@@ -352,8 +341,29 @@ class Funding:
             tot += abs(_f(p.get("positionAmt")))
         return tot
 
-    def _cancel(self, api, s):
-        try: api.req("DELETE", "/openApi/swap/v2/trade/allOpenOrders", {"symbol": s})
+    def _close_own(self, api, s, ps, qty, qp):
+        """Закрити свій обсяг; чуже на цій монеті (інший бот, ручна угода) лишається. None — закривати вже нічого."""
+        amt = self._pos_amt(api, s, ps)
+        rest = min(amt, qty)
+        if rest <= 0: return None
+        px = self._market_close(api, s, ps, rest, qp)
+        other = amt - rest + 1e-9
+        if self._pos_amt(api, s, ps) > other:
+            time.sleep(1)
+            if self._pos_amt(api, s, ps) > other: raise BingXError("позиція лишилась після закриття")
+        return px
+
+    def _cancel(self, api, s, stop=None):
+        """Прибрати свій стоп. Якщо на монеті є чужа позиція — лише його, щоб не зняти чужий захист."""
+        try:
+            pos = api.req("GET", "/openApi/swap/v2/user/positions", {"symbol": s}) or []
+            if not any(x.get("symbol") == s and _f(x.get("positionAmt")) != 0 for x in pos):
+                api.req("DELETE", "/openApi/swap/v2/trade/allOpenOrders", {"symbol": s}); return
+            o = api.req("GET", "/openApi/swap/v2/trade/openOrders", {"symbol": s}) or {}
+            mine = [x for x in ((o.get("orders") or []) if isinstance(o, dict) else o)
+                    if stop and x.get("side") == "BUY" and "STOP" in str(x.get("type")) and abs(_f(x.get("stopPrice")) / stop - 1) < 1e-6]
+            for x in mine: api.req("DELETE", "/openApi/swap/v2/trade/order", {"symbol": s, "orderId": x.get("orderId")})
+            if not mine: self.log(f"{s}: на монеті є інша позиція, ордери не чіпаю — перевір стоп вручну")
         except BingXError as e: self.log(f"{s}: скасування ордерів: {e}")
 
     def _market_close(self, api, s, ps, q, qp):
@@ -436,7 +446,7 @@ def stats(data_dir):
     except FileNotFoundError:
         return "FUNDING: угод ще немає."
     out = []
-    for mode in ("LIVE", "DRY"):
+    for mode in ("LIVE", "DEMO", "DRY"):
         nets = []
         for r in rows:
             if r.get("mode") != mode or not str(r.get("note", "")).startswith(NOTE): continue
@@ -444,7 +454,7 @@ def stats(data_dir):
             except (TypeError, ValueError): pass
         if not nets: continue
         win = sum(n > 0 for n in nets)
-        out.append(f"{'РЕАЛ' if mode == 'LIVE' else 'СУХИЙ'}: угод {len(nets)}, у плюсі {win / len(nets) * 100:.0f}%, "
+        out.append(f"{dict(LIVE='РЕАЛ', DEMO='ДЕМО', DRY='СУХИЙ')[mode]}: угод {len(nets)}, у плюсі {win / len(nets) * 100:.0f}%, "
                    f"середнє нетто {statistics.mean(nets):+.3f}%, медіана {statistics.median(nets):+.3f}%")
     bad = sum(r.get("exit_how") in ("NOT_CLOSED", "emergency") for r in rows)
     if bad: out.append(f"аварійних / незакритих: {bad}")

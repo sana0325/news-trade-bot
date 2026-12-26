@@ -19,8 +19,8 @@ import java.time.format.DateTimeFormatter
  * Будь-яка помилка запису НЕ зупиняє бота: показується в UI один раз (BotState.storageError).
  */
 object PublicStore {
-    const val DIR = "ndscan"
-    const val LOG = "ndscan_log.txt"
+    const val DIR = BuildConfig.STORE_DIR      // ndscan або fundbot
+    const val LOG = DIR + "_log.txt"
     private const val MAX_LOG_BYTES = 20L * 1024 * 1024
     private const val KEEP_OLD_LOGS = 10
     // Старі Android знають лише «Europe/Kiev»
@@ -93,11 +93,11 @@ object PublicStore {
         if (logSize < 0) logSize = size(LOG)
         if (logSize <= MAX_LOG_BYTES) return
         val date = ZonedDateTime.now(KYIV).toLocalDate().toString()
-        var newName = "ndscan_log_$date.txt"
-        if (exists(newName)) newName = "ndscan_log_${date}_${ZonedDateTime.now(KYIV).format(DateTimeFormatter.ofPattern("HHmmss"))}.txt"
+        var newName = "${DIR}_log_$date.txt"
+        if (exists(newName)) newName = "${DIR}_log_${date}_${ZonedDateTime.now(KYIV).format(DateTimeFormatter.ofPattern("HHmmss"))}.txt"
         rename(LOG, newName)
         uris.remove(LOG); logSize = 0
-        val old = listNames().filter { it.startsWith("ndscan_log_") && it.endsWith(".txt") }.sorted()
+        val old = listNames().filter { it.startsWith(DIR + "_log_") && it.endsWith(".txt") }.sorted()
         old.dropLast(KEEP_OLD_LOGS).forEach { delete(it) }
     }
 

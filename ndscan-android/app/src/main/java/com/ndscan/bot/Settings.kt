@@ -64,6 +64,7 @@ object Settings {
     }
 
     fun seed(ctx: Context) {
+        if (BuildConfig.FUNDING) return
         val dir = ctx.filesDir
         for (name in SEED_IF_ABSENT) {
             val f = File(dir, name)
@@ -97,7 +98,7 @@ object Settings {
     }
 
     /** Перемикач стратегій: AUTO / NDSCAN / FUNDING (strategy.json, діє одразу). */
-    fun mode(ctx: Context): String = secure(ctx).getString("strat_mode", "AUTO") ?: "AUTO"
+    fun mode(ctx: Context): String = if (BuildConfig.FUNDING) "FUNDING" else secure(ctx).getString("strat_mode", "AUTO") ?: "AUTO"
     fun setMode(ctx: Context, m: String) { secure(ctx).edit().putString("strat_mode", m).commit(); writeFunding(ctx) }
     fun byMarket(ctx: Context): Boolean = secure(ctx).getBoolean("strat_market", true)
     fun setByMarket(ctx: Context, v: Boolean) { secure(ctx).edit().putBoolean("strat_market", v).commit(); writeFunding(ctx) }
@@ -105,6 +106,33 @@ object Settings {
     fun setSnapTest(ctx: Context, v: Boolean) { secure(ctx).edit().putBoolean("fd_snap", v).commit(); writeFunding(ctx) }
     fun fundingDry(ctx: Context): Boolean = secure(ctx).getBoolean("fd_dry_run", true)
     fun setFundingDry(ctx: Context, v: Boolean) { secure(ctx).edit().putBoolean("fd_dry_run", v).commit(); writeFunding(ctx) }
+
+    // ---- окремий застосунок Funding ----
+
+    /** DRY — без ордерів, DEMO — ордери на демо-рахунку, LIVE — реальні. */
+    fun botMode(ctx: Context): String {
+        val p = secure(ctx)
+        return if (p.getBoolean("fd_dry_run", true)) "DRY" else if (p.getBoolean("bx_demo", true)) "DEMO" else "LIVE"
+    }
+    fun botModeLabel(ctx: Context) = when (botMode(ctx)) { "DRY" -> "без угод"; "DEMO" -> "демо"; else -> "РЕАЛ" }
+
+    /** Повертає текст відмови або null. Діє одразу, без перезапуску бота. */
+    fun setBotMode(ctx: Context, m: String): String? {
+        val p = secure(ctx)
+        if (m != "DRY" && (p.getString("bx_key", "").isNullOrBlank() || p.getString("bx_secret", "").isNullOrBlank()))
+            return "Спочатку введіть ключі BingX у «Налаштуваннях»"
+        // Незакритий шорт бот дозакриває на тому рахунку, де відкрив, тож рахунок міняти не можна.
+        val open = runCatching { JSONObject(File(ctx.filesDir, "funding_open.json").readText()).length() }.getOrDefault(0)
+        if (open > 0 && m != "DRY" && p.getBoolean("bx_demo", true) != (m == "DEMO"))
+            return "Є відкрита угода. Дочекайтеся, поки бот її закриє"
+        p.edit().putBoolean("fd_dry_run", m == "DRY").apply { if (m != "DRY") putBoolean("bx_demo", m == "DEMO") }.commit()
+        writeBotFiles(ctx)
+        return null
+    }
+
+    val FD_NOTIONAL = if (BuildConfig.FUNDING) "30" else "100"
+    val FD_EXIT = if (BuildConfig.FUNDING) "120" else "180"
+    val FD_MAX_N = if (BuildConfig.FUNDING) "1" else "2"
 
     /** strategy.json і funding.json — модуль FUNDING (перечитується щосекунди, без перезапуску бота). */
     fun writeFunding(ctx: Context) {
@@ -115,15 +143,15 @@ object Settings {
             .put("record", p.getBoolean("fd_record", true))
             .put("snap", snapTest(ctx))
             .put("dry_run", p.getBoolean("fd_dry_run", true))
-            .put("notional_usdt", num("fd_notional", 100.0))
+            .put("notional_usdt", num("fd_notional", FD_NOTIONAL.toDouble()))
             .put("leverage", num("fd_leverage", 5.0).toInt())
             .put("threshold_pct", num("fd2_threshold", 0.3))
             .put("min_interval_h", num("fd2_interval", 4.0))
             .put("min_turnover", num("fd2_turnover", 5000.0))
             .put("stop_pct", num("fd2_stop", 5.0))
             .put("enter_sec", num("fd2_enter_sec", 300.0))
-            .put("exit_sec", num("fd2_exit_sec", 180.0))
-            .put("max_per_funding", num("fd_max_n", 2.0).toInt())
+            .put("exit_sec", num("fd2_exit_sec", FD_EXIT.toDouble()))
+            .put("max_per_funding", num("fd_max_n", FD_MAX_N.toDouble()).toInt())
             .toString(1))
     }
 

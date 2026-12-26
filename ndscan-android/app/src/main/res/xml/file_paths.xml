@@ -2,4 +2,5 @@
 <paths>
     <files-path name="files" path="." />
     <external-path name="downloads" path="Download/ndscan/" />
+    <external-path name="fund_downloads" path="Download/fundbot/" />
 </paths>

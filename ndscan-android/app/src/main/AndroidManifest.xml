@@ -15,8 +15,8 @@
     <application
         android:name=".App"
         android:allowBackup="false"
-        android:icon="@drawable/ic_bot"
-        android:label="ndscan"
+        android:icon="${appIcon}"
+        android:label="${appLabel}"
         android:theme="@style/AppTheme">
 
         <activity

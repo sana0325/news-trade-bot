@@ -71,7 +71,7 @@ class BotService : Service() {
     private val handler = Handler(pollThread.looper)
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
 
-    private val runner by lazy { Python.getInstance().getModule("runner") }
+    private val runner by lazy { Python.getInstance().getModule(if (BuildConfig.FUNDING) "fundbot" else "runner") }
 
     private val poll = object : Runnable {
         override fun run() {
@@ -194,14 +194,15 @@ class BotService : Service() {
     private fun buildNotification(s: Status): Notification {
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        val title = "ndscan: " + stateLabel(s.state)
+        val title = BuildConfig.BOT + ": " + stateLabel(s.state)
         val loop = if (s.loopTs > 0) timeFmt.format(Date(s.loopTs)) else "—"
-        val text = "Блок ${s.block ?: "—"} · сигналів за 6г: ${s.signals6h} · цикл $loop"
+        val text = if (BuildConfig.FUNDING) "${Settings.botModeLabel(this)} · відкритих угод ${s.trades} · цикл $loop"
+            else "Блок ${s.block ?: "—"} · сигналів за 6г: ${s.signals6h} · цикл $loop"
         return NotificationCompat.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_stat)
             .setContentTitle(title)
             .setContentText(text)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(
+            .setStyle(NotificationCompat.BigTextStyle().bigText(if (BuildConfig.FUNDING) text else
                 "$text\nВідставання ${s.lag ?: "—"} · у слежці ${s.watch} · депозитів ${s.deposits} · угод ${s.trades}"))
             .setOngoing(true)
             .setOnlyAlertOnce(true)

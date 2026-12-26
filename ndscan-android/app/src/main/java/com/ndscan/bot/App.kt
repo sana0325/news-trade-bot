@@ -22,7 +22,7 @@ class App : Application() {
         if (!Python.isStarted()) Python.start(AndroidPlatform(this))
         PublicStore.init(this)
         val ver = try { packageManager.getPackageInfo(packageName, 0).versionName } catch (e: Exception) { "?" }
-        PublicStore.append(PublicStore.LOG, "${PublicStore.kyivNow()} === START ndscan v$ver ===\n")
+        PublicStore.append(PublicStore.LOG, "${PublicStore.kyivNow()} === START ${BuildConfig.BOT} v$ver ===\n")
         BotState.setLog(PublicStore.tail(PublicStore.LOG, BotState.MAX_LOG))
         BotService.createChannels(this)
         WorkManager.getInstance(this).enqueueUniquePeriodicWork(
@@ -62,7 +62,7 @@ fun tryStart(ctx: Context, action: String) {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         val n = NotificationCompat.Builder(ctx, BotService.CHANNEL_ALERT)
             .setSmallIcon(R.drawable.ic_stat)
-            .setContentTitle("ndscan не зміг перезапуститися")
+            .setContentTitle("${BuildConfig.BOT} не зміг перезапуститися")
             .setContentText("Відкрийте застосунок і дайте виняток з оптимізації батареї")
             .setContentIntent(open)
             .setAutoCancel(true)

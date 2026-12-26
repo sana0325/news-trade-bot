@@ -43,9 +43,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.io.File
 
-private val Green = Color(0xFF2ECC71)
-private val Red = Color(0xFFE74C3C)
-private val Amber = Color(0xFFF5B301)
+internal val Green = Color(0xFF2ECC71)
+internal val Red = Color(0xFFE74C3C)
+internal val Amber = Color(0xFFF5B301)
 
 class MainActivity : ComponentActivity() {
 
@@ -59,7 +59,7 @@ class MainActivity : ComponentActivity() {
             requestPermissions(arrayOf(android.Manifest.permission.WRITE_EXTERNAL_STORAGE), 7)   // Download/ndscan на Android 8–9
         setContent {
             MaterialTheme(colorScheme = darkColorScheme(primary = Green, background = Color(0xFF0E1116), surface = Color(0xFF161B22))) {
-                Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) { AppScreen() }
+                Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) { if (BuildConfig.FUNDING) FundApp() else AppScreen() }
             }
         }
     }
@@ -207,14 +207,14 @@ private fun ModeCard() {
 }
 
 @Composable
-private fun Row2(k: String, v: String) {
+internal fun Row2(k: String, v: String) {
     Row(Modifier.fillMaxWidth()) {
         Text(k, Modifier.weight(1f), color = Color(0xFF9AA4B2))
         Text(v, fontWeight = FontWeight.Medium)
     }
 }
 
-private fun duration(ms: Long): String {
+internal fun duration(ms: Long): String {
     val m = ms / 60_000
     return if (m >= 60 * 24) "${m / 1440} д ${m % 1440 / 60} г" else "${m / 60} г ${m % 60} хв"
 }
@@ -498,7 +498,7 @@ fun SettingsScreen() {
 }
 
 @Composable
-private fun Section(t: String) = Text(t, Modifier.padding(top = 12.dp), color = Green, fontWeight = FontWeight.Bold, fontSize = 18.sp)
+internal fun Section(t: String) = Text(t, Modifier.padding(top = 12.dp), color = Green, fontWeight = FontWeight.Bold, fontSize = 18.sp)
 
 // ------------------------- Налаштування телефону -------------------------
 
@@ -517,21 +517,21 @@ fun PhoneScreen() {
 
         Section("2. Автозапуск")
         Text("На Xiaomi, Huawei, Oppo, Vivo, Samsung є власні «вбивці» фонових застосунків. " +
-            "Увімкніть для ndscan «Автозапуск» і вимкніть «Економію енергії» / «Сон для невикористовуваних застосунків».", fontSize = 13.sp)
+            "Увімкніть для ${BuildConfig.BOT} «Автозапуск» і вимкніть «Економію енергії» / «Сон для невикористовуваних застосунків».", fontSize = 13.sp)
         Button(onClick = { PhoneSettings.autostart(ctx) }, Modifier.fillMaxWidth()) { Text("Відкрити автозапуск (${Build.MANUFACTURER})") }
         Button(onClick = { PhoneSettings.appDetails(ctx) }, Modifier.fillMaxWidth()) { Text("Сторінка застосунку в налаштуваннях") }
 
         Section("3. Закріпити в недавніх")
-        Text("Відкрийте список недавніх застосунків, натисніть і утримуйте картку ndscan (або значок над нею) " +
+        Text("Відкрийте список недавніх застосунків, натисніть і утримуйте картку ${BuildConfig.BOT} (або значок над нею) " +
             "і виберіть «Закріпити» / «Заблокувати» (значок замка). На Xiaomi — потягніть картку вниз.", fontSize = 13.sp)
 
         Section("Що ще")
-        Text("• Xiaomi/MIUI: Безпека → Батарея → ndscan → «Без обмежень»; Дозволи → Автозапуск → увімкнути.\n" +
-            "• Samsung: Налаштування → Акумулятор → Обмеження фонового використання → прибрати ndscan зі «Сплячих»; " +
+        Text("• Xiaomi/MIUI: Безпека → Батарея → ${BuildConfig.BOT} → «Без обмежень»; Дозволи → Автозапуск → увімкнути.\n" +
+            "• Samsung: Налаштування → Акумулятор → Обмеження фонового використання → прибрати ${BuildConfig.BOT} зі «Сплячих»; " +
             "додати до «Ніколи не присипляти».\n" +
-            "• Huawei: Акумулятор → Запуск застосунків → ndscan → керувати вручну, увімкнути всі три перемикачі.\n" +
-            "• Oppo/Realme/OnePlus: Акумулятор → ndscan → «Дозволити фонову активність», «Автозапуск».\n" +
-            "• Не вимикайте сповіщення ndscan — без нього Android зупинить сервіс.", fontSize = 13.sp)
+            "• Huawei: Акумулятор → Запуск застосунків → ${BuildConfig.BOT} → керувати вручну, увімкнути всі три перемикачі.\n" +
+            "• Oppo/Realme/OnePlus: Акумулятор → ${BuildConfig.BOT} → «Дозволити фонову активність», «Автозапуск».\n" +
+            "• Не вимикайте сповіщення ${BuildConfig.BOT} — без нього Android зупинить сервіс.", fontSize = 13.sp)
         Spacer(Modifier.height(24.dp))
     }
 }

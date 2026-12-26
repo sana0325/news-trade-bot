@@ -5,13 +5,21 @@ plugins {
     id("com.chaquo.python")
 }
 
+// -Pbot=funding — окремий застосунок «Funding» (лише стратегія FUNDING); без параметра — ndscan, як і було.
+val fundingBot = project.findProperty("bot") == "funding"
+
 android {
     namespace = "com.ndscan.bot"
     compileSdk = 35
 
     defaultConfig {
         // Сталий applicationId і ключ — оновлення ставляться поверх без втрати даних.
-        applicationId = "com.ndscan.bot"
+        applicationId = if (fundingBot) "com.ndscan.funding" else "com.ndscan.bot"
+        manifestPlaceholders["appLabel"] = if (fundingBot) "Funding" else "ndscan"
+        manifestPlaceholders["appIcon"] = if (fundingBot) "@drawable/ic_fund" else "@drawable/ic_bot"
+        buildConfigField("boolean", "FUNDING", "$fundingBot")
+        buildConfigField("String", "BOT", if (fundingBot) "\"Funding\"" else "\"ndscan\"")
+        buildConfigField("String", "STORE_DIR", if (fundingBot) "\"fundbot\"" else "\"ndscan\"")
         minSdk = 26
         targetSdk = 35
         versionCode = (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInt()
@@ -38,7 +46,7 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     kotlinOptions { jvmTarget = "17" }
-    buildFeatures { compose = true }
+    buildFeatures { compose = true; buildConfig = true }
 }
 
 chaquopy {
